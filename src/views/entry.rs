@@ -563,7 +563,8 @@ fn download(path: &Path, cx: &mut Context<ChatView>) -> AnyElement {
         .cursor_pointer()
         .opacity(0.)
         .group_hover(PICTURE, |style| style.opacity(1.))
-        .hover(|style| style.bg(colors.inset))
+        // The other colors for this are translucent, and would show the picture.
+        .hover(|style| style.bg(colors.surface.blend(colors.inset)))
         .tab_index(0)
         // The keyboard reaches it without a pointer.
         .focus_visible(|style| style.opacity(1.).border_color(colors.focus_ring))
