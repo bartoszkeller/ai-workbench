@@ -5,8 +5,8 @@ use gpui::{
     SharedString, Styled, Subscription, Window, div, px,
 };
 use oxigen_ui::{
-    Button, Clickable, Dialog, Field, IconName, InputEvent, Page, Select, SelectItem,
-    SettingsGroup, SettingsRow, Text, TextInput, h_flex, v_flex,
+    Button, Clickable, Dialog, Disableable, Field, IconName, InputEvent, Page, Select, SelectItem,
+    SettingsGroup, SettingsRow, Switch, Text, TextInput, h_flex, v_flex,
 };
 
 use crate::{
@@ -16,8 +16,7 @@ use crate::{
     store::{Connection, Protocol, ThemeChoice},
 };
 
-/// A service whose address is known.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// A service whose address is filled in when its name is entered.
 struct Service {
     name: &'static str,
     url: &'static str,
@@ -25,20 +24,19 @@ struct Service {
     needs_key: bool,
 }
 
-const SERVICES: [Service; 7] = [
+const SERVICES: [Service; 6] = [
     Service::online("OpenAI", "https://api.openai.com/v1"),
     Service {
         protocol: Protocol::Anthropic,
         ..Service::online("Anthropic", "https://api.anthropic.com/v1")
     },
     Service::online(
-        "Google Gemini",
+        "Gemini",
         "https://generativelanguage.googleapis.com/v1beta/openai",
     ),
     Service::online("OpenRouter", "https://openrouter.ai/api/v1"),
     Service::local("Ollama", "http://localhost:11434/v1"),
     Service::local("LM Studio", "http://localhost:1234/v1"),
-    Service::local("Other, compatible with OpenAI", ""),
 ];
 
 impl Service {
@@ -58,19 +56,27 @@ impl Service {
         }
     }
 
-    /// The name of a connection. Unknown services are called by their address.
-    fn name_for(&self, url: &str) -> String {
-        if !self.url.is_empty() {
-            return self.name.to_owned();
-        }
-        let host = url.split_once("://").map_or(url, |(_, rest)| rest);
-        host.split('/').next().unwrap_or(host).to_owned()
+    /// The service that is part of a name, such as "OpenAI (work)".
+    fn named(name: &str) -> Option<&'static Service> {
+        let name = name.to_lowercase();
+        SERVICES
+            .iter()
+            .find(|service| name.contains(&service.name.to_lowercase()))
+    }
+
+    fn at(url: &str) -> Option<&'static Service> {
+        let url = url.trim().trim_end_matches('/');
+        SERVICES.iter().find(|service| service.url == url)
     }
 }
 
-impl SelectItem for Service {
+impl SelectItem for Protocol {
     fn label(&self) -> SharedString {
-        self.name.into()
+        match self {
+            Protocol::OpenAi => "Compatible with OpenAI",
+            Protocol::Anthropic => "Anthropic",
+        }
+        .into()
     }
 }
 
@@ -95,14 +101,18 @@ pub struct SettingsView {
     _subscriptions: [Subscription; 2],
 }
 
-/// The dialog for a new connection.
+/// The dialog for a new connection or for changing one.
 struct Form {
-    service: Service,
+    /// The connection that is changed.
+    known: Option<ConnectionId>,
+    name: Entity<TextInput>,
+    protocol: Protocol,
     url: Entity<TextInput>,
     key: Entity<TextInput>,
     /// Errors appear after the first attempt to connect.
     checked: bool,
-    _subscriptions: [Subscription; 2],
+    focused: bool,
+    _subscriptions: [Subscription; 3],
 }
 
 impl EventEmitter<ChooseImageModel> for SettingsView {}
@@ -121,26 +131,88 @@ impl SettingsView {
         }
     }
 
-    pub fn open_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let service = SERVICES[0];
-        let url = cx.new(|cx| TextInput::new(cx).initial(service.url));
+    /// Opens the dialog, empty or with the connection that is to be changed.
+    pub fn open_form(
+        &mut self,
+        known: Option<Connection>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (id, name, url, protocol) = match known {
+            Some(known) => (Some(known.id), known.name, known.url, known.protocol),
+            None => (None, String::new(), String::new(), Protocol::OpenAi),
+        };
+        let name = cx.new(|cx| TextInput::new(cx).placeholder("OpenAI").initial(name));
+        let url = cx.new(|cx| {
+            TextInput::new(cx)
+                .placeholder("https://api.openai.com/v1")
+                .initial(url)
+        });
         let key = cx.new(|cx| TextInput::new(cx).password());
         let mut watch = |input: &Entity<TextInput>| {
-            cx.subscribe_in(input, window, |this, _, event, window, cx| match event {
-                InputEvent::Submit => this.connect(window, cx),
-                InputEvent::Change => cx.notify(),
-                InputEvent::Focus | InputEvent::Blur => {}
-            })
+            cx.subscribe_in(
+                input,
+                window,
+                |this, input, event, window, cx| match event {
+                    InputEvent::Submit => this.connect(window, cx),
+                    InputEvent::Change => this.complete(input, window, cx),
+                    InputEvent::Focus | InputEvent::Blur => {}
+                },
+            )
         };
-        let subscriptions = [watch(&url), watch(&key)];
+        let subscriptions = [watch(&name), watch(&url), watch(&key)];
         self.form = Some(Form {
-            service,
+            known: id,
+            name,
+            protocol,
             url,
             key,
             checked: false,
+            focused: false,
             _subscriptions: subscriptions,
         });
         cx.notify();
+    }
+
+    /// Lets the person type at once when the dialog has opened.
+    fn focus_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(form) = self.form.as_mut().filter(|form| !form.focused) else {
+            return;
+        };
+        form.focused = true;
+        let focus = form.name.focus_handle(cx);
+        // The dialog itself takes the focus after this frame.
+        window.defer(cx, move |window, cx| {
+            window.defer(cx, move |window, cx| focus.focus(window, cx));
+        });
+    }
+
+    /// Fills in what follows from the name or the address of a known service.
+    fn complete(
+        &mut self,
+        changed: &Entity<TextInput>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.notify();
+        let Some(form) = &mut self.form else { return };
+        let url = form.url.read(cx).text();
+        let service = if *changed == form.name {
+            // An address that the person has entered stays.
+            let replaceable = url.trim().is_empty() || Service::at(url).is_some();
+            let new = form.known.is_none() && replaceable;
+            Service::named(form.name.read(cx).text()).filter(|_| new)
+        } else if *changed == form.url {
+            Service::at(url)
+        } else {
+            None
+        };
+        let Some(service) = service else { return };
+        form.protocol = service.protocol;
+        if *changed == form.name {
+            form.url
+                .update(cx, |url, cx| url.reset_text(service.url, window, cx));
+        }
     }
 
     fn close_form(&mut self, cx: &mut Context<Self>) {
@@ -151,27 +223,29 @@ impl SettingsView {
     fn connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(form) = &mut self.form else { return };
         form.checked = true;
-        let wrong = match (form.url_error(cx), form.key_error(cx)) {
-            (Some(_), _) => Some(&form.url),
-            (None, Some(_)) => Some(&form.key),
-            (None, None) => None,
-        };
-        if let Some(field) = wrong {
+        let wrong = [
+            (form.name_error(cx), &form.name),
+            (form.url_error(cx), &form.url),
+            (form.key_error(cx), &form.key),
+        ];
+        if let Some((_, field)) = wrong.iter().find(|(error, _)| error.is_some()) {
             field.focus_handle(cx).focus(window, cx);
             cx.notify();
             return;
         }
-        let url = form.url.read(cx).text().trim().to_owned();
+        let text = |input: &Entity<TextInput>| input.read(cx).text().trim().to_owned();
         let connection = Connection {
-            id: ConnectionId::random(),
-            name: form.service.name_for(&url),
-            protocol: form.service.protocol,
-            url,
+            id: form.known.clone().unwrap_or_else(ConnectionId::random),
+            name: text(&form.name),
+            protocol: form.protocol,
+            url: text(&form.url),
         };
         let key = Secret::new(form.key.read(cx).text());
-        self.shared
-            .connections
-            .update(cx, |connections, cx| connections.add(connection, key, cx));
+        let new = form.known.is_none();
+        self.shared.connections.update(cx, |all, cx| match new {
+            true => all.add(connection, key, cx),
+            false => all.change(connection, key, cx),
+        });
         self.close_form(cx);
     }
 
@@ -195,7 +269,7 @@ impl SettingsView {
                 .into_any_element(),
         };
         let add = Button::new("add", "Add connection…")
-            .on_click(cx.listener(|this, _, window, cx| this.open_form(window, cx)));
+            .on_click(cx.listener(|this, _, window, cx| this.open_form(None, window, cx)));
         v_flex().gap_3().child(list).child(h_flex().child(add))
     }
 
@@ -205,12 +279,15 @@ impl SettingsView {
         state: String,
         cx: &mut Context<Self>,
     ) -> SettingsRow {
-        let Connection { id, name, .. } = connection;
+        let Connection { id, name, .. } = connection.clone();
         let title = name.clone();
         let button = |action: &str, icon, label: &'static str| {
             let id = SharedString::from(format!("{action}-{}", id.as_str()));
             Button::icon_only(id, icon, label)
         };
+        let edit = button("edit", IconName::Edit, "Edit").on_click(cx.listener(
+            move |this, _, window, cx| this.open_form(Some(connection.clone()), window, cx),
+        ));
         let reload = button("reload", IconName::Refresh, "Load models again");
         let remove = button("remove", IconName::Trash, "Remove");
         let reload = reload.on_click(cx.listener({
@@ -225,21 +302,37 @@ impl SettingsView {
             this.removing = Some((id.clone(), name.clone()));
             cx.notify();
         }));
-        SettingsRow::new(title, h_flex().gap_1().child(reload).child(remove)).description(state)
+        SettingsRow::new(
+            title,
+            h_flex().gap_1().child(reload).child(edit).child(remove),
+        )
+        .description(state)
     }
 
     fn pictures(&self, cx: &mut Context<Self>) -> SettingsGroup {
-        let model = self.shared.settings.read(cx).image_model.clone();
+        let settings = self.shared.settings.read(cx);
+        let (model, ask) = (settings.image_model.clone(), settings.ask_for_image_model);
+        let missing = model.is_none();
         let name = match model {
             Some(model) => self.shared.connections.read(cx).info(&model).name,
             None => "Choose…".to_owned(),
         };
         let choose = Button::new("image-model", name)
             .on_click(cx.listener(|_, _, _, cx| cx.emit(ChooseImageModel)));
-        SettingsGroup::new("Pictures").row(
-            SettingsRow::new("Model for pictures", choose)
-                .description("Every chat model can use it when a picture is wanted"),
-        )
+        let switch = Switch::new("use-default", !ask && !missing)
+            .disabled(missing)
+            .on_change(cx.listener(|this, on: &bool, _, cx| {
+                this.shared.settings.update(cx, |settings, cx| {
+                    settings.ask_for_image_model = !on;
+                    cx.notify();
+                });
+            }));
+        SettingsGroup::new("Pictures")
+            .row(SettingsRow::new("Default model", choose))
+            .row(
+                SettingsRow::new("Use the default model", switch)
+                    .description("When off, you choose a model for every picture"),
+            )
     }
 
     fn appearance(&self, cx: &mut Context<Self>) -> SettingsGroup {
@@ -283,31 +376,43 @@ impl SettingsView {
     }
 
     fn dialog(&self, form: &Form, cx: &mut Context<Self>) -> Dialog {
-        let service = Select::new("service", SERVICES, form.service).on_change(cx.listener(
-            |this, service: &Service, window, cx| {
+        let protocol = [Protocol::OpenAi, Protocol::Anthropic];
+        let protocol = Select::new("protocol", protocol, form.protocol).on_change(cx.listener(
+            |this, protocol: &Protocol, _, cx| {
                 if let Some(form) = &mut this.form {
-                    form.service = *service;
-                    form.checked = false;
-                    form.url
-                        .update(cx, |url, cx| url.reset_text(service.url, window, cx));
+                    form.protocol = *protocol;
                 }
                 cx.notify();
             },
         ));
-        let key_label = match form.service.needs_key {
-            true => "API key",
-            false => "API key (optional)",
+        let [name_error, url_error, key_error] = match form.checked {
+            true => [form.name_error(cx), form.url_error(cx), form.key_error(cx)],
+            false => [None; 3],
         };
-        let (url_error, key_error) = match form.checked {
-            true => (form.url_error(cx), form.key_error(cx)),
-            false => (None, None),
+        let (title, action, key_hint) = match form.known {
+            Some(_) => (
+                "Edit connection",
+                "Save",
+                "Leave it empty to keep the saved key",
+            ),
+            None => (
+                "Add connection",
+                "Connect",
+                "Kept in the password store of the system",
+            ),
         };
-        Dialog::new("connect", "Add connection")
-            .child(Field::new("Service", service))
+        let name = Field::new("Name", form.name.clone()).error(name_error);
+        let name = match form.known {
+            Some(_) => name,
+            None => name.hint("The names of well-known services fill in the address"),
+        };
+        Dialog::new("connect", title)
+            .child(name)
             .child(Field::new("Address", form.url.clone()).error(url_error))
+            .child(Field::new("Type", protocol))
             .child(
-                Field::new(key_label, form.key.clone())
-                    .hint("Kept in the password store of the system")
+                Field::new("API key", form.key.clone())
+                    .hint(key_hint)
                     .error(key_error),
             )
             .action(
@@ -315,7 +420,7 @@ impl SettingsView {
                     .on_click(cx.listener(|this, _, _, cx| this.close_form(cx))),
             )
             .action(
-                Button::new("connect", "Connect")
+                Button::new("connect", action)
                     .primary()
                     .on_click(cx.listener(|this, _, window, cx| this.connect(window, cx))),
             )
@@ -324,6 +429,11 @@ impl SettingsView {
 }
 
 impl Form {
+    fn name_error(&self, cx: &App) -> Option<&'static str> {
+        let empty = self.name.read(cx).text().trim().is_empty();
+        empty.then_some("Enter a name")
+    }
+
     fn url_error(&self, cx: &App) -> Option<&'static str> {
         let url = self.url.read(cx).text().trim();
         let host = ["https://", "http://"]
@@ -335,12 +445,15 @@ impl Form {
 
     fn key_error(&self, cx: &App) -> Option<&'static str> {
         let missing = Secret::new(self.key.read(cx).text()).is_none();
-        (self.service.needs_key && missing).then_some("This service needs an API key")
+        let service = Service::at(self.url.read(cx).text());
+        let needed = self.known.is_none() && service.is_some_and(|service| service.needs_key);
+        (needed && missing).then_some("This service needs an API key")
     }
 }
 
 impl Render for SettingsView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.focus_form(window, cx);
         let form = self.form.as_ref().map(|form| self.dialog(form, cx));
         let removal = self.removing.as_ref();
         let removal = removal.map(|(id, name)| self.removal(id, name, cx));
@@ -359,9 +472,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn unknown_services_are_called_by_their_address() {
-        let [openai, .., other] = SERVICES;
-        assert_eq!(openai.name_for("https://proxy.example/v1"), "OpenAI");
-        assert_eq!(other.name_for("http://localhost:8080/v1"), "localhost:8080");
+    fn services_are_known_by_name_and_address() {
+        let url = |name| Service::named(name).map(|service| service.url);
+        assert_eq!(url("openai (work)"), Some("https://api.openai.com/v1"));
+        assert_eq!(url("My server"), None);
+        assert!(Service::at("http://localhost:11434/v1/ ").is_some_and(|s| !s.needs_key));
     }
 }

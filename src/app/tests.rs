@@ -1,6 +1,7 @@
 use std::{
     path::Path,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
 use async_channel::{Receiver, Sender};
@@ -15,6 +16,7 @@ use super::*;
 use crate::{
     access::AccessMode,
     chat::{Answer, ConnectionId, Entry, Status, ToolCall},
+    conversation::Question,
     provider::{Event, ModelInfo, Provider, ProviderError, Reply, Request, Stop},
     store::{Connection, Protocol},
 };
@@ -23,11 +25,22 @@ use crate::{
 #[derive(Default)]
 struct Double {
     asked: Mutex<Vec<(Request, Sender<Event>)>>,
+    /// The models that were asked for a picture.
+    painted: Mutex<Vec<String>>,
 }
 
 impl Provider for Double {
     fn models(&self) -> Result<Vec<ModelInfo>, ProviderError> {
-        Ok(vec![ModelInfo::named("small"), ModelInfo::named("large")])
+        let painter = ModelInfo {
+            writes: false,
+            paints: true,
+            ..ModelInfo::named("brush")
+        };
+        Ok(vec![
+            ModelInfo::named("small"),
+            ModelInfo::named("large"),
+            painter,
+        ])
     }
 
     fn stream(&self, request: Request) -> Receiver<Event> {
@@ -36,7 +49,8 @@ impl Provider for Double {
         receiver
     }
 
-    fn picture(&self, _: &str, _: &str) -> Result<Vec<u8>, ProviderError> {
+    fn picture(&self, model: &str, _: &str) -> Result<Vec<u8>, ProviderError> {
+        self.painted.lock().unwrap().push(model.to_owned());
         Err(ProviderError::Unexpected("No pictures here".to_owned()))
     }
 }
@@ -143,6 +157,34 @@ impl App {
     fn work_in(&self, folder: &Path, cx: &mut VisualTestContext) {
         self.chat(cx)
             .update(cx, |chat, cx| chat.set_project(Some(folder.to_owned()), cx));
+    }
+
+    /// Waits for a tool that works on its own thread, until the model is asked
+    /// for the next step.
+    fn wait_for_request(&self, count: usize, cx: &mut VisualTestContext) {
+        for _ in 0..500 {
+            cx.run_until_parked();
+            if self.requests() >= count {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("the model was not asked again");
+    }
+
+    fn painted(&self) -> Vec<String> {
+        self.model.painted.lock().unwrap().clone()
+    }
+
+    /// Lets the model ask for a picture.
+    fn want_picture(&self, cx: &mut VisualTestContext) {
+        // Pictures are made on a thread of their own.
+        cx.executor().allow_parking();
+        write(cx, "Paint a cat");
+        self.finish(
+            vec![call("generate_image", json!({ "prompt": "A cat" }))],
+            cx,
+        );
     }
 
     fn decide(&self, allowed: bool, cx: &mut VisualTestContext) {
@@ -412,4 +454,57 @@ fn text_of_several_messages_can_be_copied(cx: &mut TestAppContext) {
     assert_eq!(copied(cx).as_deref(), Some("old"));
     cx.simulate_keystrokes(shortcut!("a"));
     assert_eq!(copied(cx).as_deref(), Some("Question\n\nFirst\n\nSecond"));
+}
+
+#[gpui::test]
+fn a_picture_without_a_default_model_waits_for_one(cx: &mut TestAppContext) {
+    let (app, cx) = open(cx);
+    app.want_picture(cx);
+    let chat = app.chat(cx);
+    let question = chat.read_with(cx, |chat, _| chat.question("1"));
+    assert_eq!(question, Some(Question::ImageModel));
+    // More access does not choose a model.
+    chat.update(cx, |chat, cx| chat.set_access(AccessMode::Full, cx));
+    cx.run_until_parked();
+    assert!(chat.read_with(cx, |chat, _| chat.needs_attention()));
+    app.workbench.update_in(cx, |this, window, cx| {
+        this.choose_model(ModelUse::ThisPicture, window, cx);
+    });
+    cx.run_until_parked();
+    // Only the model for pictures is offered, so it is the first one.
+    cx.simulate_keystrokes("enter");
+    app.wait_for_request(2, cx);
+    assert_eq!(app.painted(), ["brush"]);
+    let settings = app.shared(cx).settings;
+    assert!(settings.read_with(cx, |settings, _| settings.image_model.is_none()));
+}
+
+#[gpui::test]
+fn a_picture_can_be_declined(cx: &mut TestAppContext) {
+    let (app, cx) = open(cx);
+    app.want_picture(cx);
+    app.decide(false, cx);
+    assert!(app.painted().is_empty());
+    assert_eq!(app.requests(), 2);
+}
+
+#[gpui::test]
+fn the_default_model_for_pictures_is_used_unless_switched_off(cx: &mut TestAppContext) {
+    let (app, cx) = open(cx);
+    let shared = app.shared(cx);
+    let brush = shared.connections.read_with(cx, |all, _| all.painters());
+    let brush = brush[0].0.clone();
+    app.workbench.update(cx, |this, cx| {
+        this.set_model(ModelUse::Pictures, brush, cx);
+    });
+    app.want_picture(cx);
+    app.wait_for_request(2, cx);
+    assert_eq!(app.painted(), ["brush"]);
+    app.finish(Vec::new(), cx);
+    shared
+        .settings
+        .update(cx, |settings, _| settings.ask_for_image_model = true);
+    app.want_picture(cx);
+    assert_eq!(app.painted().len(), 1);
+    assert!(app.chat(cx).read_with(cx, |chat, _| chat.needs_attention()));
 }

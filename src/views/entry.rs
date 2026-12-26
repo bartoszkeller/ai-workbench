@@ -13,12 +13,13 @@ use oxigen_ui::{
 };
 
 use super::{
-    chat::ChatView,
+    chat::{ChatRequest, ChatView},
     rich_text::{change, code_text, markdown},
     selection::{NotSelecting, Pieces},
 };
 use crate::{
     chat::{Answer, Attachment, Outcome, Prompt, Status, ToolCall},
+    conversation::Question,
     markdown::Block,
 };
 
@@ -147,7 +148,8 @@ fn call(
     view: &ChatView,
     cx: &mut Context<ChatView>,
 ) -> AnyElement {
-    let waits = view.waits_for_approval(&call.id, cx);
+    let question = view.question(&call.id, cx);
+    let waits = question.is_some();
     let open = waits || view.is_open(&call.id);
     let colors = Theme::get(cx).colors;
     let title = match &call.preview {
@@ -211,7 +213,7 @@ fn call(
         .when(card, |step| step.surface(cx))
         .child(header)
         .when(open, |card| card.child(details(call, pieces, cx)))
-        .children(waits.then(|| approval(cx)))
+        .children(question.map(|question| approval(question, cx)))
         .children(picture.map(|path| painted(path, cx)))
         .into_any_element()
 }
@@ -262,29 +264,42 @@ fn boxed(text: gpui::Stateful<gpui::Div>, cx: &App) -> gpui::Stateful<gpui::Div>
         .bg(Theme::get(cx).colors.inset)
 }
 
-fn approval(cx: &mut Context<ChatView>) -> AnyElement {
+fn approval(question: Question, cx: &mut Context<ChatView>) -> AnyElement {
+    let (hint, main) = match question {
+        Question::Permission(_) => (None, allow(cx)),
+        Question::ImageModel => (
+            Some(Text::new("Choose the model that makes this picture").muted()),
+            Button::new("choose", "Choose model…")
+                .primary()
+                .on_click(cx.listener(|_, _, _, cx| cx.emit(ChatRequest::ChooseImageModel))),
+        ),
+    };
     h_flex()
         .not_selecting()
         .px_3()
         .pb_3()
         .gap_2()
-        .justify_end()
+        .flex_wrap()
+        .children(hint)
+        .child(div().flex_1())
         .child(
             Button::new("decline", "Decline")
                 .on_click(cx.listener(|this, _, _, cx| this.decide(false, cx))),
         )
-        .child(
-            Button::new("allow", "Allow")
-                .primary()
-                .on_click(cx.listener(|this, click: &ClickEvent, _, cx| {
-                    // The next question can appear under the pointer, so a double
-                    // click must not answer it unread.
-                    if click.click_count() < 2 {
-                        this.decide(true, cx);
-                    }
-                })),
-        )
+        .child(main)
         .into_any_element()
+}
+
+fn allow(cx: &mut Context<ChatView>) -> Button {
+    Button::new("allow", "Allow")
+        .primary()
+        .on_click(cx.listener(|this, click: &ClickEvent, _, cx| {
+            // The next question can appear under the pointer, so a double click
+            // must not answer it unread.
+            if click.click_count() < 2 {
+                this.decide(true, cx);
+            }
+        }))
 }
 
 fn painted(path: &Path, cx: &mut Context<ChatView>) -> AnyElement {

@@ -23,7 +23,10 @@ pub struct Settings {
     pub connections: Vec<Connection>,
     /// Used for the next chat.
     pub model: Option<ModelRef>,
+    /// The default for pictures.
     pub image_model: Option<ModelRef>,
+    /// Whether to ask for a model for every picture, in spite of the default.
+    pub ask_for_image_model: bool,
     pub access: AccessMode,
     pub theme: ThemeChoice,
     /// The latest first.

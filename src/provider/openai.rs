@@ -27,22 +27,17 @@ impl OpenAi {
 
 impl Provider for OpenAi {
     fn models(&self) -> Result<Vec<ModelInfo>, ProviderError> {
-        let list = self.client.get(&format!("{}/models", self.url))?;
+        // OpenRouter leaves out models that do not write unless it is asked.
+        let query = match self.url.contains("//openrouter.ai/") {
+            true => "?output_modalities=all",
+            false => "",
+        };
+        let list = self.client.get(&format!("{}/models{query}", self.url))?;
         let models = list["data"]
             .as_array()
             .ok_or_else(|| ProviderError::Unexpected("There is no list of models.".into()))?;
-        Ok(models
-            .iter()
-            .filter_map(|model| {
-                let id = model["id"].as_str()?;
-                // Gemini puts the kind of the resource in front.
-                let name = id.strip_prefix("models/").unwrap_or(id).to_owned();
-                Some(ModelInfo {
-                    name,
-                    ..ModelInfo::named(id)
-                })
-            })
-            .collect())
+        let models = models.iter().filter_map(info);
+        Ok(models.filter(|info| info.writes || info.paints).collect())
     }
 
     fn stream(&self, request: Request) -> Receiver<Event> {
@@ -53,7 +48,11 @@ impl Provider for OpenAi {
 
     fn picture(&self, model: &str, prompt: &str) -> Result<Vec<u8>, ProviderError> {
         let url = format!("{}/images/generations", self.url);
-        let body = json!({ "model": model, "prompt": prompt, "n": 1 });
+        let mut body = json!({ "model": model, "prompt": prompt, "n": 1 });
+        // Others send this by themselves, and new models of OpenAI reject it.
+        if self.url.contains("//generativelanguage.googleapis.com/") {
+            body["response_format"] = "b64_json".into();
+        }
         let answer = self.client.post(&url, &body)?;
         let picture = &answer["data"][0];
         if let Some(data) = picture["b64_json"].as_str() {
@@ -68,6 +67,48 @@ impl Provider for OpenAi {
             )),
         }
     }
+}
+
+fn info(model: &Value) -> Option<ModelInfo> {
+    let id = model["id"].as_str()?;
+    // Gemini puts the kind of the resource in front.
+    let name = id.strip_prefix("models/").unwrap_or(id);
+    let (writes, paints) = match model["architecture"]["output_modalities"].as_array() {
+        Some(kinds) => {
+            let has = |kind: &str| kinds.iter().any(|known| known == kind);
+            (has("text"), has("image"))
+        }
+        None => (true, sounds_like_painter(name)),
+    };
+    Some(ModelInfo {
+        name: name.to_owned(),
+        writes,
+        paints,
+        ..ModelInfo::named(id)
+    })
+}
+
+/// Most services tell nothing but the name of a model.
+fn sounds_like_painter(name: &str) -> bool {
+    const WORDS: [&str; 14] = [
+        "image",
+        "images",
+        "imagen",
+        "dall",
+        "flux",
+        "flux1",
+        "flux2",
+        "diffusion",
+        "sdxl",
+        "sd3",
+        "seedream",
+        "recraft",
+        "ideogram",
+        "midjourney",
+    ];
+    let name = name.to_lowercase();
+    name.split(|sign: char| !sign.is_alphanumeric())
+        .any(|word| WORDS.contains(&word))
 }
 
 fn body(request: &Request) -> Value {
@@ -304,5 +345,28 @@ mod tests {
         );
         assert_eq!(messages[3]["tool_call_id"], "a");
         assert!(body.get("tools").is_none());
+    }
+
+    #[test]
+    fn painters_are_found_by_what_is_known_about_them() {
+        let painter = |model: Value| {
+            let info = info(&model).unwrap();
+            (info.writes, info.paints)
+        };
+        for id in [
+            "gpt-image-1",
+            "dall-e-3",
+            "models/imagen-4.0",
+            "black-forest-labs/FLUX.1-dev",
+        ] {
+            assert!(painter(json!({ "id": id })).1, "{id}");
+        }
+        for id in ["gpt-5", "llama-3.2-vision", "imagination-7b"] {
+            assert_eq!(painter(json!({ "id": id })), (true, false), "{id}");
+        }
+        let told = json!({ "id": "x/image", "architecture": { "output_modalities": ["text"] } });
+        assert_eq!(painter(told), (true, false));
+        let told = json!({ "id": "x/y", "architecture": { "output_modalities": ["image"] } });
+        assert_eq!(painter(told), (false, true));
     }
 }

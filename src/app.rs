@@ -126,7 +126,10 @@ enum Place {
 #[derive(Clone, Copy)]
 enum ModelUse {
     Chat,
+    /// The default for pictures.
     Pictures,
+    /// Only the picture that waits in the current chat.
+    ThisPicture,
 }
 
 impl Workbench {
@@ -340,6 +343,9 @@ impl Workbench {
                     window,
                     |this, _, request, window, cx| match request {
                         ChatRequest::ChooseModel => this.choose_model(ModelUse::Chat, window, cx),
+                        ChatRequest::ChooseImageModel => {
+                            this.choose_model(ModelUse::ThisPicture, window, cx);
+                        }
                         ChatRequest::OpenSettings => this.connect(window, cx),
                     },
                 );
@@ -365,14 +371,17 @@ impl Workbench {
         self.show_settings(cx);
         if let Some(desk) = self.desk() {
             desk.settings
-                .update(cx, |settings, cx| settings.open_form(window, cx));
+                .update(cx, |settings, cx| settings.open_form(None, window, cx));
         }
     }
 
     fn choose_model(&mut self, purpose: ModelUse, window: &mut Window, cx: &mut Context<Self>) {
-        let for_pictures = matches!(purpose, ModelUse::Pictures);
         let Some(desk) = self.desk() else { return };
-        let choices = desk.shared.connections.read(cx).choices(for_pictures);
+        let connections = desk.shared.connections.read(cx);
+        let choices = match purpose {
+            ModelUse::Chat => connections.writers(),
+            ModelUse::Pictures | ModelUse::ThisPicture => connections.painters(),
+        };
         if choices.is_empty() {
             Toast::new(Severity::Info, "There are no models yet")
                 .description("Add a connection, or wait until its models are loaded.")
@@ -413,12 +422,18 @@ impl Workbench {
             match purpose {
                 ModelUse::Chat => settings.model = Some(model.clone()),
                 ModelUse::Pictures => settings.image_model = Some(model.clone()),
+                ModelUse::ThisPicture => return,
             }
             cx.notify();
         });
-        if let (ModelUse::Chat, Some(conversation)) = (purpose, conversation) {
-            conversation.update(cx, |chat, cx| chat.set_model(model, cx));
-        }
+        let Some(conversation) = conversation else {
+            return;
+        };
+        conversation.update(cx, |chat, cx| match purpose {
+            ModelUse::Chat => chat.set_model(model, cx),
+            ModelUse::ThisPicture => chat.paint_with(model, cx),
+            ModelUse::Pictures => {}
+        });
     }
 
     fn begin_rename(&mut self, cx: &mut Context<Self>) {

@@ -61,6 +61,7 @@ fn model_info(model: &Value) -> Option<ModelInfo> {
         name: model["display_name"].as_str().unwrap_or(id).to_owned(),
         max_output: model["max_tokens"].as_u64(),
         adaptive_thinking: thinking.as_bool().unwrap_or(false),
+        ..ModelInfo::named(id)
     })
 }
 

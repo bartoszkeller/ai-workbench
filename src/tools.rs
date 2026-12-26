@@ -198,9 +198,11 @@ pub struct Place {
 #[derive(Clone)]
 pub struct Services {
     pub store: Store,
-    /// The model that makes pictures, if one was chosen.
-    pub painter: Option<(Arc<dyn Provider>, String)>,
+    pub painter: Option<Painter>,
 }
+
+/// The service and the model that make a picture.
+pub type Painter = (Arc<dyn Provider>, String);
 
 #[derive(Deserialize)]
 struct ListArguments {
@@ -618,9 +620,7 @@ async fn run(command: String, folder: PathBuf, timeout: Duration) -> Outcome {
 
 async fn paint(prompt: String, services: Services) -> Outcome {
     let Some((provider, model)) = services.painter else {
-        return Outcome::failed(
-            "No model for pictures is chosen. The user can choose one in the settings.",
-        );
+        return Outcome::failed("The connection of the chosen model is not available.");
     };
     let painted = unblock(move || {
         let bytes = provider

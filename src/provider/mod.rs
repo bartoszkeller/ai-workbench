@@ -66,6 +66,10 @@ pub struct ModelInfo {
     pub max_output: Option<u64>,
     /// Whether the model can decide by itself how long to think.
     pub adaptive_thinking: bool,
+    /// Whether the model answers with text.
+    pub writes: bool,
+    /// Whether the model makes pictures, as far as that is known.
+    pub paints: bool,
 }
 
 impl ModelInfo {
@@ -77,6 +81,8 @@ impl ModelInfo {
             id,
             max_output: None,
             adaptive_thinking: false,
+            writes: true,
+            paints: false,
         }
     }
 }

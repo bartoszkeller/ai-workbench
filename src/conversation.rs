@@ -12,7 +12,7 @@ use crate::{
     connections::Connections,
     provider::{Event, ProviderError, Reply, Request, Stop},
     store::{Settings, Store},
-    tools::{self, Action, Services},
+    tools::{self, Action, Painter, Services},
 };
 
 /// What every part of the app works with.
@@ -35,8 +35,22 @@ pub struct Conversation {
 /// An action that waits for the person.
 struct Approval {
     call: String,
-    risk: Risk,
-    answer: Sender<bool>,
+    question: Question,
+    answer: Sender<Decision>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Question {
+    /// Whether an action with this risk may be carried out.
+    Permission(Risk),
+    /// Which model makes the picture.
+    ImageModel,
+}
+
+enum Decision {
+    Allowed,
+    Declined,
+    Model(ModelRef),
 }
 
 /// Why there is no complete answer.
@@ -101,9 +115,10 @@ impl Conversation {
         self.problem.as_ref()
     }
 
-    /// Whether the call with this id waits for the person.
-    pub fn waits_for_approval(&self, call: &str) -> bool {
-        self.approval.as_ref().is_some_and(|open| open.call == call)
+    /// What the person has to answer before the call with this id goes on.
+    pub fn question(&self, call: &str) -> Option<Question> {
+        let open = self.approval.as_ref().filter(|open| open.call == call)?;
+        Some(open.question)
     }
 
     pub fn needs_attention(&self) -> bool {
@@ -135,22 +150,35 @@ impl Conversation {
         self.changed(cx);
     }
 
-    /// Answers the open question about an action.
+    /// Answers whether an action may be carried out.
     pub fn decide(&mut self, allowed: bool, cx: &mut Context<Self>) {
+        let decision = match allowed {
+            true => Decision::Allowed,
+            false => Decision::Declined,
+        };
+        self.answer(decision, cx);
+    }
+
+    /// Makes the picture that waits for a model.
+    pub fn paint_with(&mut self, model: ModelRef, cx: &mut Context<Self>) {
+        let open = self.approval.as_ref();
+        if open.is_some_and(|open| open.question == Question::ImageModel) {
+            self.answer(Decision::Model(model), cx);
+        }
+    }
+
+    fn answer(&mut self, decision: Decision, cx: &mut Context<Self>) {
         if let Some(approval) = self.approval.take() {
             // The other side is gone if the chat was stopped at the same time.
-            approval.answer.try_send(allowed).ok();
+            approval.answer.try_send(decision).ok();
             cx.notify();
         }
     }
 
     pub fn set_access(&mut self, access: AccessMode, cx: &mut Context<Self>) {
         self.chat.access = access;
-        if self
-            .approval
-            .as_ref()
-            .is_some_and(|open| access.allows(open.risk))
-        {
+        let open = self.approval.as_ref().map(|open| open.question);
+        if matches!(open, Some(Question::Permission(risk)) if access.allows(risk)) {
             self.decide(true, cx);
         }
         self.changed(cx);
@@ -225,13 +253,18 @@ impl Conversation {
     }
 
     fn services(&self, cx: &Context<Self>) -> Services {
-        let painter = self.shared.settings.read(cx).image_model.clone();
-        let connections = self.shared.connections.read(cx);
+        let settings = self.shared.settings.read(cx);
+        let default = settings.image_model.clone();
+        let default = default.filter(|_| !settings.ask_for_image_model);
         Services {
             store: self.shared.store.clone(),
-            painter: painter
-                .and_then(|model| Some((connections.provider(&model.connection)?, model.model))),
+            painter: default.and_then(|model| self.painter(model, cx)),
         }
+    }
+
+    fn painter(&self, model: ModelRef, cx: &Context<Self>) -> Option<Painter> {
+        let connections = self.shared.connections.read(cx);
+        Some((connections.provider(&model.connection)?, model.model))
     }
 
     fn append(&mut self, text: &str, cx: &mut Context<Self>) {
@@ -265,20 +298,25 @@ impl Conversation {
         &mut self,
         id: &str,
         action: &Action,
+        services: &Services,
         cx: &mut Context<Self>,
-    ) -> Option<async_channel::Receiver<bool>> {
+    ) -> Option<async_channel::Receiver<Decision>> {
         if let Some(call) = self.chat.call_mut(id) {
             call.preview = Some(action.preview());
         }
         cx.notify();
         let risk = action.risk();
-        if self.chat.access.allows(risk) {
-            return None;
-        }
+        let needs_model = matches!(action, Action::Picture { .. }) && services.painter.is_none();
+        // Choosing a model is a permission too.
+        let question = match needs_model {
+            true => Question::ImageModel,
+            false if self.chat.access.allows(risk) => return None,
+            false => Question::Permission(risk),
+        };
         let (answer, decision) = async_channel::bounded(1);
         self.approval = Some(Approval {
             call: id.to_owned(),
-            risk,
+            question,
             answer,
         });
         Some(decision)
@@ -357,7 +395,7 @@ async fn answer(this: &WeakEntity<Conversation>, cx: &mut AsyncApp) -> Result<Re
 
 /// Carries out one call, if the mode or the person allows it.
 async fn act(this: &WeakEntity<Conversation>, id: &str, cx: &mut AsyncApp) -> Result<(), Halt> {
-    let (call, project, services) = update(this, cx, |this, cx| {
+    let (call, project, mut services) = update(this, cx, |this, cx| {
         let services = this.services(cx);
         (
             this.chat.call_mut(id).cloned(),
@@ -371,13 +409,19 @@ async fn act(this: &WeakEntity<Conversation>, id: &str, cx: &mut AsyncApp) -> Re
     let outcome = match action.await {
         Err(reason) => Outcome::failed(reason),
         Ok(action) => {
-            let allowed = match update(this, cx, |this, cx| this.ask(id, &action, cx))? {
-                Some(decision) => decision.recv().await.unwrap_or(false),
-                None => true,
+            let question = update(this, cx, |this, cx| this.ask(id, &action, &services, cx))?;
+            let decision = match question {
+                Some(decision) => decision.recv().await.unwrap_or(Decision::Declined),
+                None => Decision::Allowed,
             };
-            match allowed {
-                true => background.spawn(action.run(services)).await,
-                false => Outcome::declined(),
+            if let Decision::Model(model) = &decision {
+                services.painter = update(this, cx, |this, cx| this.painter(model.clone(), cx))?;
+            }
+            match decision {
+                Decision::Allowed | Decision::Model(_) => {
+                    background.spawn(action.run(services)).await
+                }
+                Decision::Declined => Outcome::declined(),
             }
         }
     };

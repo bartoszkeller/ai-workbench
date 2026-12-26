@@ -27,7 +27,7 @@ use super::{
 use crate::{
     access::AccessMode,
     chat::{Attachment, Entry, Prompt},
-    conversation::{Conversation, Shared},
+    conversation::{Conversation, Question, Shared},
     markdown::{self, Block},
     store::AttachError,
 };
@@ -60,6 +60,8 @@ pub fn bind_keys(cx: &mut App) {
 /// What the chat asks the window to do.
 pub enum ChatRequest {
     ChooseModel,
+    /// For the picture that waits for one.
+    ChooseImageModel,
     OpenSettings,
 }
 
@@ -134,8 +136,8 @@ impl ChatView {
         cx.defer_in(window, |this, window, cx| this.focus(window, cx));
     }
 
-    pub fn waits_for_approval(&self, call: &str, cx: &App) -> bool {
-        self.conversation.read(cx).waits_for_approval(call)
+    pub fn question(&self, call: &str, cx: &App) -> Option<Question> {
+        self.conversation.read(cx).question(call)
     }
 
     pub fn is_working(&self, cx: &App) -> bool {
@@ -725,7 +727,7 @@ impl ChatView {
             .on_click(cx.listener(|_, _, _, cx| cx.emit(ChatRequest::ChooseModel)));
         let main = match working {
             true => Button::icon_only("stop", IconName::Stop, "Stop")
-                .style(ButtonStyle::Secondary)
+                .style(oxigen_ui::ButtonStyle::Secondary)
                 .on_click(cx.listener(|this, _, _, cx| this.stop(cx))),
             false => Button::icon_only("send", IconName::ArrowUp, "Send")
                 .primary()

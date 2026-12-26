@@ -72,7 +72,47 @@ impl Connections {
             settings.connections.push(connection.clone());
             cx.notify();
         });
-        if let Some(key) = &key {
+        self.save_key(&connection, key.as_ref(), cx);
+        let provider = provider::connect(&connection, key);
+        let loading = self.load(connection.id.clone(), provider.clone(), cx);
+        self.live.push(Live {
+            connection,
+            catalog: Catalog::Loading,
+            provider: Some(provider),
+            _loading: loading,
+        });
+        cx.notify();
+    }
+
+    /// Replaces a connection that has the same id. Without a key, the saved one
+    /// stays in use.
+    pub fn change(&mut self, connection: Connection, key: Option<Secret>, cx: &mut Context<Self>) {
+        self.settings.update(cx, |settings, cx| {
+            let mut known = settings.connections.iter_mut();
+            if let Some(known) = known.find(|known| known.id == connection.id) {
+                *known = connection.clone();
+            }
+            cx.notify();
+        });
+        self.save_key(&connection, key.as_ref(), cx);
+        let provider = key.map(|key| provider::connect(&connection, Some(key)));
+        let loading = match provider.clone() {
+            Some(provider) => self.load(connection.id.clone(), provider, cx),
+            None => self.unlock(connection.clone(), cx),
+        };
+        if let Some(live) = self.find_mut(&connection.id) {
+            *live = Live {
+                connection,
+                catalog: Catalog::Loading,
+                provider,
+                _loading: loading,
+            };
+        }
+        cx.notify();
+    }
+
+    fn save_key(&self, connection: &Connection, key: Option<&Secret>, cx: &mut Context<Self>) {
+        if let Some(key) = key {
             let saving = cx.write_credentials(
                 &credential(&connection.id),
                 &connection.name,
@@ -86,15 +126,6 @@ impl Connections {
             })
             .detach();
         }
-        let provider = provider::connect(&connection, key);
-        let loading = self.load(connection.id.clone(), provider.clone(), cx);
-        self.live.push(Live {
-            connection,
-            catalog: Catalog::Loading,
-            provider: Some(provider),
-            _loading: loading,
-        });
-        cx.notify();
     }
 
     pub fn remove(&mut self, id: &ConnectionId, cx: &mut Context<Self>) {
@@ -136,22 +167,35 @@ impl Connections {
             .unwrap_or_else(|| ModelInfo::named(&model.model))
     }
 
-    /// Every model with the name of its service, for choosing one.
-    pub fn choices(&self, for_pictures: bool) -> Vec<(ModelRef, String)> {
-        self.live
-            .iter()
-            .filter(|live| !for_pictures || live.connection.protocol != Protocol::Anthropic)
-            .flat_map(|live| {
-                let Connection { id, name, .. } = &live.connection;
-                self.models(id).iter().map(move |info| {
-                    let model = ModelRef {
-                        connection: id.clone(),
-                        model: info.id.clone(),
-                    };
-                    (model, format!("{} ({name})", info.name))
-                })
-            })
-            .collect()
+    /// The models for chats, with the names of their services.
+    pub fn writers(&self) -> Vec<(ModelRef, String)> {
+        self.choices(|_, info| info.writes)
+    }
+
+    /// The models for pictures. If none is known, every model that could be one.
+    pub fn painters(&self) -> Vec<(ModelRef, String)> {
+        let known = self.choices(|_, info| info.paints);
+        match known.is_empty() {
+            true => self.choices(|protocol, _| protocol != Protocol::Anthropic),
+            false => known,
+        }
+    }
+
+    fn choices(&self, fits: impl Fn(Protocol, &ModelInfo) -> bool) -> Vec<(ModelRef, String)> {
+        let mut choices = Vec::new();
+        for live in &self.live {
+            let Connection {
+                id, name, protocol, ..
+            } = &live.connection;
+            for info in self.models(id).iter().filter(|info| fits(*protocol, info)) {
+                let model = ModelRef {
+                    connection: id.clone(),
+                    model: info.id.clone(),
+                };
+                choices.push((model, format!("{} ({name})", info.name)));
+            }
+        }
+        choices
     }
 
     fn find(&self, id: &ConnectionId) -> Option<&Live> {
