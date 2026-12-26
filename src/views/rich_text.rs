@@ -4,16 +4,21 @@ use std::rc::Rc;
 
 use gpui::{
     AnyElement, App, ClipboardItem, ElementId, FontStyle, FontWeight, HighlightStyle,
-    InteractiveElement, IntoElement, ParentElement, SharedString, StatefulInteractiveElement,
-    StrikethroughStyle, Styled, StyledText, UnderlineStyle, div, prelude::FluentBuilder as _, px,
+    InteractiveElement, IntoElement, ParentElement, Pixels, SharedString, StrikethroughStyle,
+    Styled, StyledText, UnderlineStyle, div, px,
 };
 use oxigen_ui::{
     Button, Clickable, Divider, IconName, RADIUS, RADIUS_CARD, Sizable, Text, Theme, h_flex, v_flex,
 };
 
-use super::selection::{NotSelecting, Pieces, SelectableText};
+use super::{
+    scroll::Scroller,
+    selection::{NotSelecting, Pieces, SelectableText},
+};
 use crate::markdown::{Block, Emphasis, Rich};
 
+/// The height from which output and changes scroll.
+pub const MAX_OUTPUT_HEIGHT: Pixels = px(320.);
 /// Present on every installation of the system.
 pub const CODE_FONT: &str = if cfg!(windows) {
     "Consolas"
@@ -196,33 +201,21 @@ fn code_block(
                 .child(div().flex_1().child(Text::caption(language)))
                 .child(copy),
         )
-        .child(code_text("code", text, pieces).p_3())
+        .child(Scroller::new("code", code_text(text, pieces).p_3()))
         .into_any_element()
 }
 
-/// Leaves the wheel to the chat instead of turning it into a move sideways.
-fn sideways<E: Styled>(mut element: E) -> E {
-    element.style().restrict_scroll_to_axis = Some(true);
-    element
+/// Lines of code, which scroll sideways in a [`Scroller`] instead of wrapping.
+pub fn code_text(text: impl Into<SharedString>, pieces: &Pieces) -> gpui::Div {
+    code_style(div()).child(pieces.plain(text))
 }
 
-/// Lines of code that scroll sideways instead of wrapping.
-pub fn code_text(
-    id: impl Into<ElementId>,
-    text: impl Into<SharedString>,
-    pieces: &Pieces,
-) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id)
-        .w_full()
-        .overflow_x_scroll()
-        .map(sideways)
-        .whitespace_nowrap()
+fn code_style(text: gpui::Div) -> gpui::Div {
+    text.whitespace_nowrap()
         .font_family(CODE_FONT)
         // audit: allow(raw-text-size) the type ramp has no monospaced step
         .text_size(px(12.))
         .line_height(px(18.))
-        .child(pieces.plain(text))
 }
 
 /// The lines of a change, added and removed ones on their own color.
@@ -248,21 +241,17 @@ pub fn change(id: impl Into<ElementId>, diff: &str, pieces: &Pieces, cx: &App) -
         1 => Some("1 more line".to_owned()),
         hidden => Some(format!("{hidden} more lines")),
     };
-    v_flex()
-        .id(id)
+    let more = more.map(|more| div().px_3().text_color(colors.text_muted).child(more));
+    let lines = code_style(v_flex())
+        .pt_2()
+        .pb_3()
+        .children(rows)
+        .children(more);
+    div()
         .w_full()
-        .py_2()
         .rounded(RADIUS)
         .bg(colors.inset)
-        .overflow_x_scroll()
-        .map(sideways)
-        .whitespace_nowrap()
-        .font_family(CODE_FONT)
-        // audit: allow(raw-text-size) the type ramp has no monospaced step
-        .text_size(px(12.))
-        .line_height(px(18.))
-        .children(rows)
-        .children(more.map(|more| div().px_3().text_color(colors.text_muted).child(more)))
+        .child(Scroller::new(id, lines).max_height(MAX_OUTPUT_HEIGHT))
         .into_any_element()
 }
 

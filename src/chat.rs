@@ -1,6 +1,6 @@
 //! The content of a chat, independent of any provider and of the interface.
 
-use std::path::PathBuf;
+use std::{ops::Range, path::PathBuf, time::Duration};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -149,12 +149,38 @@ impl AttachmentKind {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Answer {
     pub text: String,
+    /// What the model thought before, if the service tells it.
+    #[serde(default)]
+    pub thinking: String,
+    /// Milliseconds spent on the answer and its calls, without the time in
+    /// which the person was asked.
+    #[serde(default)]
+    pub worked: u64,
     #[serde(default)]
     pub calls: Vec<ToolCall>,
     /// The answer exactly as an Anthropic model gave it. It contains signed
     /// reasoning that has to be sent back unchanged.
     #[serde(default)]
     pub blocks: Option<Vec<Value>>,
+}
+
+impl Answer {
+    pub fn has_thinking(&self) -> bool {
+        !self.thinking.trim().is_empty()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.text.is_empty() && self.calls.is_empty() && !self.has_thinking()
+    }
+}
+
+/// All answers that follow one message.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Turn {
+    pub entries: Range<usize>,
+    /// Whether the model did more than to answer.
+    pub has_steps: bool,
+    pub worked: Duration,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -269,6 +295,28 @@ impl Chat {
         self.touch();
     }
 
+    /// The answers around an entry. There are none around a message.
+    pub fn turn(&self, ix: usize) -> Turn {
+        let answer = |entry: &Entry| matches!(entry, Entry::Assistant(_));
+        let end = (ix + 1).min(self.entries.len());
+        let before = self.entries[..end].iter().rev();
+        let start = end - before.take_while(|entry| answer(entry)).count();
+        let after = self.entries[start..].iter();
+        let entries = start..start + after.take_while(|entry| answer(entry)).count();
+        let mut turn = Turn {
+            entries: entries.clone(),
+            has_steps: false,
+            worked: Duration::ZERO,
+        };
+        for entry in &self.entries[entries] {
+            if let Entry::Assistant(answer) = entry {
+                turn.has_steps |= !answer.calls.is_empty() || answer.has_thinking();
+                turn.worked += Duration::from_millis(answer.worked);
+            }
+        }
+        turn
+    }
+
     pub fn touch(&mut self) {
         self.updated = jiff::Timestamp::now().as_millisecond();
     }
@@ -301,10 +349,7 @@ impl Chat {
     /// Closes calls that nothing will finish any more, and removes an answer
     /// that did not even begin.
     pub fn settle(&mut self) {
-        if self
-            .answer_mut()
-            .is_some_and(|answer| *answer == Answer::default())
-        {
+        if self.answer_mut().is_some_and(|answer| answer.is_empty()) {
             self.entries.pop();
         }
         if let Some(answer) = self.answer_mut() {
@@ -365,6 +410,33 @@ mod tests {
         }));
         chat.drop_last_answer();
         assert_eq!(chat.entries.len(), 2);
+    }
+
+    #[test]
+    fn a_turn_is_everything_between_two_messages() {
+        let mut chat = Chat::new(None, None, AccessMode::default());
+        let step = Answer {
+            calls: vec![ToolCall::new("1", "search", "{}")],
+            worked: 1500,
+            ..Answer::default()
+        };
+        chat.ask(prompt("One"));
+        chat.entries.push(Entry::Assistant(step.clone()));
+        chat.entries.push(Entry::Assistant(Answer {
+            text: "Found".into(),
+            worked: 500,
+            ..Answer::default()
+        }));
+        chat.ask(prompt("Two"));
+        let turn = Turn {
+            entries: 1..3,
+            has_steps: true,
+            worked: Duration::from_secs(2),
+        };
+        assert_eq!(chat.turn(1), turn);
+        assert_eq!(chat.turn(2), turn);
+        assert_eq!(chat.turn(3).entries, 4..4);
+        assert!(!chat.turn(3).has_steps);
     }
 
     #[test]

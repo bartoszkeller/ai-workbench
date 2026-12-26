@@ -86,7 +86,7 @@ fn body(request: &Request) -> Value {
         "cache_control": { "type": "ephemeral" },
     });
     if request.model.adaptive_thinking {
-        body["thinking"] = json!({ "type": "adaptive" });
+        body["thinking"] = json!({ "type": "adaptive", "display": "summarized" });
     }
     if !request.setup.tools.is_empty() {
         let tools = request.setup.tools.iter().map(|tool| {
@@ -197,17 +197,30 @@ impl AnthropicDecoder {
 }
 
 impl Decoder for AnthropicDecoder {
-    fn read(&mut self, event: Value) -> Result<Option<String>, ProviderError> {
+    fn read(&mut self, event: Value) -> Result<Vec<Event>, ProviderError> {
         match event["type"].as_str().unwrap_or_default() {
-            "content_block_start" => self.blocks.push(event["content_block"].clone()),
+            "content_block_start" => {
+                let block = &event["content_block"];
+                let thinks = |block: &Value| block["type"] == "thinking";
+                let further = thinks(block) && self.blocks.iter().any(thinks);
+                self.blocks.push(block.clone());
+                if further {
+                    return Ok(vec![Event::Thinking("\n\n".to_owned())]);
+                }
+            }
             "content_block_delta" => {
                 let delta = &event["delta"];
                 match delta["type"].as_str().unwrap_or_default() {
                     "text_delta" => {
                         self.append("text", &delta["text"]);
-                        return Ok(delta["text"].as_str().map(str::to_owned));
+                        let text = delta["text"].as_str().map(str::to_owned);
+                        return Ok(text.map(Event::Text).into_iter().collect());
                     }
-                    "thinking_delta" => self.append("thinking", &delta["thinking"]),
+                    "thinking_delta" => {
+                        self.append("thinking", &delta["thinking"]);
+                        let text = delta["thinking"].as_str().map(str::to_owned);
+                        return Ok(text.map(Event::Thinking).into_iter().collect());
+                    }
                     "signature_delta" => self.append("signature", &delta["signature"]),
                     "input_json_delta" => self
                         .arguments
@@ -232,7 +245,7 @@ impl Decoder for AnthropicDecoder {
             }
             _ => {}
         }
-        Ok(None)
+        Ok(Vec::new())
     }
 
     fn finish(mut self) -> Option<Reply> {
@@ -256,6 +269,8 @@ mod tests {
 data: {"type":"message_start","message":{"id":"msg_1"}}
 
 data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}
+
+data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Hm"}}
 
 data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"abc"}}
 
@@ -285,21 +300,19 @@ data: {"type":"message_stop"}
 
     #[test]
     fn signed_reasoning_is_sent_back_unchanged() {
-        let (text, reply) = replay(ANSWER, AnthropicDecoder::default());
+        let (mut answer, reply) = replay(ANSWER, AnthropicDecoder::default());
         let reply = reply.unwrap();
-        assert_eq!(text, "Let me look.");
+        assert_eq!(answer.text, "Let me look.");
+        assert_eq!(answer.thinking, "Hm");
         assert_eq!(reply.calls[0].arguments, r#"{"path":"a.rs"}"#);
-        let mut answer = Answer {
-            text,
-            calls: reply.calls,
-            blocks: reply.blocks,
-        };
+        answer.calls = reply.calls;
+        answer.blocks = reply.blocks;
         answer.calls[0].outcome = Some(Outcome::done("fn main() {}"));
         let messages = answered(&answer);
         assert_eq!(
             messages[0]["content"],
             json!([
-                { "type": "thinking", "thinking": "", "signature": "abc" },
+                { "type": "thinking", "thinking": "Hm", "signature": "abc" },
                 { "type": "text", "text": "Let me look." },
                 { "type": "tool_use", "id": "t1", "name": "read_file", "input": { "path": "a.rs" } },
             ])
@@ -311,9 +324,8 @@ data: {"type":"message_stop"}
     #[test]
     fn answers_of_other_services_can_be_continued() {
         let answer = Answer {
-            text: String::new(),
             calls: vec![ToolCall::new("a", "search", "{broken")],
-            blocks: None,
+            ..Answer::default()
         };
         let messages = answered(&answer);
         assert_eq!(

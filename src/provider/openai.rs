@@ -225,7 +225,7 @@ impl OpenAiDecoder {
 }
 
 impl Decoder for OpenAiDecoder {
-    fn read(&mut self, event: Value) -> Result<Option<String>, ProviderError> {
+    fn read(&mut self, event: Value) -> Result<Vec<Event>, ProviderError> {
         if let Some(error) = event.get("error").filter(|error| !error.is_null()) {
             let message = error["message"].as_str().unwrap_or("Unknown reason");
             return Err(ProviderError::Unexpected(message.to_owned()));
@@ -253,8 +253,17 @@ impl Decoder for OpenAiDecoder {
                 _ => Stop::Complete,
             });
         }
-        let text = delta["content"].as_str().filter(|text| !text.is_empty());
-        Ok(text.map(str::to_owned))
+        // OpenAI itself does not tell the thoughts. The others use two names.
+        let piece = |name: &str| {
+            let text = delta[name].as_str().filter(|text| !text.is_empty());
+            text.map(str::to_owned)
+        };
+        let thinking = piece("reasoning_content").or_else(|| piece("reasoning"));
+        let thinking = thinking.map(Event::Thinking);
+        Ok(thinking
+            .into_iter()
+            .chain(piece("content").map(Event::Text))
+            .collect())
     }
 
     fn finish(self) -> Option<Reply> {
@@ -285,9 +294,9 @@ mod tests {
             "data: {\"choices\":[],\"usage\":{}}\n\n",
             "data: [DONE]\n\n",
         );
-        let (text, reply) = replay(source, OpenAiDecoder::default());
+        let (answer, reply) = replay(source, OpenAiDecoder::default());
         let reply = reply.unwrap();
-        assert_eq!(text, "Zażółć");
+        assert_eq!(answer.text, "Zażółć");
         assert_eq!(reply.stop, Stop::Complete);
         let calls: Vec<_> = reply
             .calls
@@ -301,10 +310,22 @@ mod tests {
     }
 
     #[test]
+    fn thoughts_are_kept_apart_from_the_answer() {
+        for name in ["reasoning", "reasoning_content"] {
+            let source = format!(
+                "data: {{\"choices\":[{{\"delta\":{{\"{name}\":\"Hm\",\"content\":\"\"}}}}]}}\n\n\
+                 data: {{\"choices\":[{{\"delta\":{{\"content\":\"Yes\"}},\"finish_reason\":\"stop\"}}]}}\n\n"
+            );
+            let (answer, _) = replay(&source, OpenAiDecoder::default());
+            assert_eq!((&*answer.thinking, &*answer.text), ("Hm", "Yes"));
+        }
+    }
+
+    #[test]
     fn an_answer_that_breaks_off_is_an_error() {
         let source = "data: {\"choices\":[{\"delta\":{\"content\":\"Hal\"}}]}\n\n";
-        let (text, reply) = replay(source, OpenAiDecoder::default());
-        assert_eq!(text, "Hal");
+        let (answer, reply) = replay(source, OpenAiDecoder::default());
+        assert_eq!(answer.text, "Hal");
         assert!(matches!(reply, Err(ProviderError::Unexpected(_))));
         let source = "data: {\"error\":{\"message\":\"Overloaded\"}}\n\n";
         let (_, reply) = replay(source, OpenAiDecoder::default());
@@ -314,12 +335,11 @@ mod tests {
     #[test]
     fn every_call_is_followed_by_a_result() {
         let answer = Answer {
-            text: String::new(),
             calls: vec![ToolCall {
                 extra: Some(json!({ "google": { "thought_signature": "x" } })),
                 ..ToolCall::new("a", "search", "{}")
             }],
-            blocks: None,
+            ..Answer::default()
         };
         let body = body(&Request {
             model: ModelInfo::named("m"),

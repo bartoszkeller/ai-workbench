@@ -1,24 +1,25 @@
 //! The entries of a chat.
 
-use std::path::Path;
+use std::{path::Path, rc::Rc, time::Duration};
 
 use gpui::{
     AnyElement, App, ClickEvent, ClipboardItem, Context, InteractiveElement, IntoElement,
-    ObjectFit, ParentElement, Pixels, RenderOnce, ScrollHandle, SharedString,
-    StatefulInteractiveElement, Styled, StyledImage, Window, div, img, prelude::*, px, relative,
+    ObjectFit, ParentElement, SharedString, StatefulInteractiveElement, Styled, StyledImage, div,
+    img, prelude::*, px, relative,
 };
 use oxigen_ui::{
-    Button, Clickable, Icon, IconName, InteractiveExt, RADIUS, RADIUS_CARD, Scrollbar, Sizable,
-    Spinner, SurfaceExt, Text, Theme, h_flex, v_flex,
+    Button, Clickable, Icon, IconName, InteractiveExt, RADIUS, RADIUS_CARD, Sizable, Spinner,
+    SurfaceExt, Text, Theme, h_flex, v_flex,
 };
 
 use super::{
     chat::{ChatRequest, ChatView},
-    rich_text::{change, code_text, markdown},
+    rich_text::{MAX_OUTPUT_HEIGHT, change, code_text, markdown},
+    scroll::Scroller,
     selection::{NotSelecting, Pieces},
 };
 use crate::{
-    chat::{Answer, Attachment, Outcome, Prompt, Status, ToolCall},
+    chat::{Answer, Attachment, Entry, Outcome, Prompt, Status, ToolCall, Turn},
     conversation::Question,
     markdown::Block,
 };
@@ -95,67 +96,280 @@ pub struct AnswerPlace {
     pub complete: bool,
     /// It can be given again.
     pub last: bool,
+    pub turn: Turn,
 }
 
+/// The parsed texts of an answer.
+pub struct Written {
+    pub text: Rc<Vec<Block>>,
+    pub thinking: Rc<Vec<Block>>,
+}
+
+/// Names the steps of a turn among the parts that can be opened.
+pub fn turn_key(turn: &Turn) -> String {
+    format!("turn-{}", turn.entries.start)
+}
+
+/// An answer. Its steps are hidden behind the first line of the turn. Returns
+/// `None` if nothing is left to show.
 pub fn answer(
     place: AnswerPlace,
     answer: &Answer,
+    written: &Written,
+    pieces: &Pieces,
+    view: &ChatView,
+    cx: &mut Context<ChatView>,
+) -> Option<AnyElement> {
+    let ix = place.ix;
+    let open = view.is_open(&turn_key(&place.turn));
+    let begins = place.turn.has_steps && place.turn.entries.start == ix;
+    let mut parts = Vec::new();
+    if begins {
+        parts.push(summary(&place, open, view, cx));
+    }
+    // The order here is the order in a copy.
+    if open && answer.has_thinking() {
+        parts.push(thoughts(ix, &written.thinking, pieces, view, cx));
+    }
+    let is_step = !answer.calls.is_empty();
+    let has_text = !answer.text.is_empty() && (open || !is_step);
+    if has_text && open && !is_step {
+        parts.push(rule(cx).w_full().my_1().into_any_element());
+    }
+    if has_text {
+        let written_text = markdown(format!("answer-{ix}"), &written.text, pieces, cx);
+        let text = div()
+            .w_full()
+            .when(place.turn.has_steps, |text| text.py_1());
+        parts.push(text.child(written_text).into_any_element());
+    }
+    let calls = answer.calls.iter();
+    parts.extend(calls.filter_map(|c| call(ix, c, open, pieces, view, cx)));
+    // Between two steps of a task, buttons would only interrupt the text.
+    if has_text && place.complete && !is_step {
+        parts.push(answer_tools(&answer.text, place.last, cx));
+    }
+    let row = v_flex().id(("answer", ix)).w_full().gap_1();
+    (!parts.is_empty()).then(|| row.children(parts).into_any_element())
+}
+
+fn answer_tools(text: &str, last: bool, cx: &mut Context<ChatView>) -> AnyElement {
+    let text = text.to_owned();
+    let copy = Button::icon_only("copy", IconName::Copy, "Copy")
+        .small()
+        .on_click(move |_, _, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+        });
+    let again = last.then(|| {
+        Button::icon_only("again", IconName::Refresh, "Answer again")
+            .small()
+            .on_click(cx.listener(|this, _, _, cx| this.retry(cx)))
+    });
+    // Lines up the icons with the text.
+    h_flex()
+        .not_selecting()
+        .ml(px(-6.))
+        .gap_1()
+        .child(copy)
+        .children(again)
+        .into_any_element()
+}
+
+/// The line that opens the steps of a turn.
+fn summary(
+    place: &AnswerPlace,
+    open: bool,
+    view: &ChatView,
+    cx: &mut Context<ChatView>,
+) -> AnyElement {
+    let chat = view.conversation().read(cx);
+    let entries = &chat.chat().entries;
+    let running = chat.is_working() && place.turn.entries.end == entries.len();
+    let waits = chat.needs_attention();
+    let title = match running {
+        true => {
+            let time = duration(place.turn.worked + chat.busy_for());
+            let step = entries.last().filter(|_| !open && !waits).map(current_step);
+            let step = step.map(|step| format!(" · {step}")).unwrap_or_default();
+            format!("Working for {time}{step}")
+        }
+        // Chats of earlier versions do not know the time.
+        false if place.turn.worked.is_zero() => "Worked".to_owned(),
+        false => {
+            let last = entries.get(place.turn.entries.end - 1);
+            let ended = match last.is_some_and(was_stopped) {
+                true => "Stopped after",
+                false => "Worked for",
+            };
+            format!("{ended} {}", duration(place.turn.worked))
+        }
+    };
+    let icon = match running && !waits {
+        true => Some(Spinner::new().size(px(16.)).into_any_element()),
+        false => None,
+    };
+    let header = Header {
+        icon,
+        title,
+        status: None,
+        open,
+        key: Some(turn_key(&place.turn)),
+    };
+    div()
+        .id("summary")
+        .w_full()
+        .child(header.draw(cx).child(rule(cx).flex_1()))
+        .into_any_element()
+}
+
+fn was_stopped(entry: &Entry) -> bool {
+    let Entry::Assistant(answer) = entry else {
+        return false;
+    };
+    let mut outcomes = answer.calls.iter().filter_map(|call| call.outcome.as_ref());
+    outcomes.any(|outcome| outcome.status == Status::Stopped)
+}
+
+/// Separates the work from the answer.
+fn rule(cx: &App) -> gpui::Div {
+    div().h(px(1.)).bg(Theme::get(cx).colors.border)
+}
+
+/// What the model does right now.
+fn current_step(entry: &Entry) -> String {
+    let calls = match entry {
+        Entry::Assistant(answer) => answer.calls.as_slice(),
+        Entry::User(_) => &[],
+    };
+    let call = calls.iter().find(|call| call.outcome.is_none());
+    call.map_or_else(|| "Thinking".to_owned(), title)
+}
+
+fn duration(time: Duration) -> String {
+    let seconds = time.as_secs().max(1);
+    match (seconds / 3600, seconds / 60 % 60, seconds % 60) {
+        (0, 0, seconds) => format!("{seconds} s"),
+        (0, minutes, 0) => format!("{minutes} min"),
+        (0, minutes, seconds) => format!("{minutes} min {seconds} s"),
+        (hours, 0, _) => format!("{hours} h"),
+        (hours, minutes, _) => format!("{hours} h {minutes} min"),
+    }
+}
+
+fn thoughts(
+    ix: usize,
     blocks: &[Block],
     pieces: &Pieces,
     view: &ChatView,
     cx: &mut Context<ChatView>,
 ) -> AnyElement {
-    let ix = place.ix;
-    let has_text = !answer.text.is_empty();
-    // The order here is the order in a copy.
-    let text = has_text.then(|| markdown(format!("answer-{ix}"), blocks, pieces, cx));
-    let calls = answer.calls.iter();
-    let calls: Vec<_> = calls.map(|c| call(c, pieces, view, cx)).collect();
-    // Between two steps of a task, buttons would only interrupt the text.
-    let tools = (has_text && place.complete && answer.calls.is_empty()).then(|| {
-        let text = answer.text.clone();
-        let copy = Button::icon_only("copy", IconName::Copy, "Copy")
-            .small()
-            .on_click(move |_, _, cx| {
-                cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
-            });
-        let again = place.last.then(|| {
-            Button::icon_only("again", IconName::Refresh, "Answer again")
-                .small()
-                .on_click(cx.listener(|this, _, _, cx| this.retry(cx)))
-        });
-        // Lines up the icons with the text.
-        h_flex()
-            .not_selecting()
-            .ml(px(-6.))
-            .gap_1()
-            .child(copy)
-            .children(again)
-    });
+    let key = format!("thinking-{ix}");
+    let open = view.is_open(&key);
+    let header = Header {
+        icon: Some(step_icon(IconName::Brain, cx)),
+        title: "Thinking".to_owned(),
+        status: None,
+        open,
+        key: Some(key),
+    };
+    let muted = Theme::get(cx).colors.text_muted;
+    let header = header.draw(cx);
     v_flex()
-        .id(("answer", ix))
+        .id("thinking")
         .w_full()
-        .gap_2()
-        .children(text)
-        .children(calls)
-        .children(tools)
+        .child(header)
+        .when(open, |step| {
+            step.child(
+                div()
+                    .w_full()
+                    .py_1()
+                    .text_color(muted)
+                    .child(markdown("thoughts", blocks, pieces, cx)),
+            )
+        })
         .into_any_element()
 }
 
+/// The line of a step, which shows and hides its details.
+struct Header {
+    icon: Option<AnyElement>,
+    title: String,
+    status: Option<AnyElement>,
+    open: bool,
+    /// What the line opens, if the person may close it.
+    key: Option<String>,
+}
+
+impl Header {
+    fn draw(self, cx: &mut Context<ChatView>) -> gpui::Stateful<gpui::Div> {
+        let colors = Theme::get(cx).colors;
+        let open = self.open;
+        let line = h_flex()
+            .id("header")
+            .not_selecting()
+            .aria_label(self.title.clone())
+            .w_full()
+            .h(px(28.))
+            .gap_2()
+            .rounded(RADIUS)
+            .children(self.icon)
+            .child(div().min_w_0().truncate().child(self.title));
+        let Some(key) = self.key else {
+            return line.children(self.status);
+        };
+        line.role(gpui::Role::Button)
+            .aria_expanded(open)
+            .when(!open, |line| line.text_color(colors.text_muted))
+            .hover(|style| style.text_color(colors.text))
+            .interactive(cx)
+            .on_click(cx.listener(move |this, _, _, cx| this.toggle(&key, cx)))
+            .child(
+                Icon::new(match open {
+                    true => IconName::ChevronDown,
+                    false => IconName::ChevronRight,
+                })
+                .size(px(14.))
+                .color(colors.text_muted),
+            )
+            .children(self.status)
+    }
+}
+
+fn step_icon(icon: IconName, cx: &App) -> AnyElement {
+    let color = Theme::get(cx).colors.text_muted;
+    let icon = Icon::new(icon).size(px(16.)).color(color);
+    icon.into_any_element()
+}
+
+fn title(call: &ToolCall) -> String {
+    match &call.preview {
+        Some(preview) => preview.title.clone(),
+        None => call.name.replace('_', " "),
+    }
+}
+
+/// A tool call. In a closed turn, only questions and pictures are visible.
 fn call(
+    ix: usize,
     call: &ToolCall,
+    turn_open: bool,
     pieces: &Pieces,
     view: &ChatView,
     cx: &mut Context<ChatView>,
-) -> AnyElement {
+) -> Option<AnyElement> {
     let question = view.question(&call.id, cx);
     let waits = question.is_some();
-    let open = waits || view.is_open(&call.id);
+    let picture = call.outcome.as_ref().and_then(|o| o.picture.as_deref());
+    let step = v_flex()
+        .id(SharedString::from(format!("call-{}", call.id)))
+        .w_full();
+    if !turn_open && !waits {
+        return picture.map(|path| step.child(painted(path, cx)).into_any_element());
+    }
+    // Some services use the same ids in every answer.
+    let key = format!("call-{ix}-{}", call.id);
+    let open = waits || view.is_open(&key);
     let colors = Theme::get(cx).colors;
-    let title = match &call.preview {
-        Some(preview) => preview.title.clone(),
-        None => call.name.replace('_', " "),
-    };
     let status = match &call.outcome {
         None if waits || !view.is_working(cx) => None,
         None => Some(Spinner::new().size(px(14.)).into_any_element()),
@@ -173,52 +387,23 @@ fn call(
                 .into_any_element()
         }),
     };
-    let picture = call.outcome.as_ref().and_then(|o| o.picture.as_deref());
-    // Only a question is a card. What other steps show is as wide as the chat.
-    let card = waits;
-    let header = h_flex()
-        .id("header")
-        .not_selecting()
-        .role(gpui::Role::Button)
-        .aria_label(title.clone())
-        .aria_expanded(open)
-        .min_h(px(34.))
-        .when(card, |header| header.px_3())
-        // Lines up the icon with the text above, and still leaves room on hover.
-        .when(!card, |header| {
-            let header = header.mx(px(-8.)).px_2();
-            header.when(!open, |header| header.text_color(colors.text_muted))
-        })
-        .gap(px(10.))
-        .rounded(RADIUS)
-        .child(Icon::new(icon(&call.name)).color(colors.text_muted))
-        .child(div().flex_1().min_w_0().truncate().child(title))
-        .children(status)
-        .when(!waits, |header| {
-            let id = call.id.clone();
-            header
-                .hover(|style| style.bg(colors.hover))
-                .interactive(cx)
-                .on_click(cx.listener(move |this, _, _, cx| this.toggle(&id, cx)))
-                .child(
-                    Icon::new(match open {
-                        true => IconName::ChevronUp,
-                        false => IconName::ChevronDown,
-                    })
-                    .color(colors.text_muted),
-                )
-        });
-    v_flex()
-        .id(SharedString::from(format!("call-{}", call.id)))
-        .w_full()
-        .when(card, |step| step.surface(cx))
-        .child(header)
+    let header = Header {
+        icon: Some(step_icon(icon(&call.name), cx)),
+        title: title(call),
+        status,
+        open,
+        key: (!waits).then_some(key),
+    };
+    let step = step
+        // Only a question is a card. What other steps show is as wide as the chat.
+        .when(waits, |step| step.surface(cx).pt_1())
+        .child(header.draw(cx).when(waits, |header| header.px_3()))
         .when(open, |step| {
-            step.child(details(call, pieces, cx).when(card, |details| details.px_3().pb_3()))
+            step.child(details(call, pieces, cx).when(waits, |details| details.px_3().pb_3()))
         })
         .children(question.map(|question| approval(question, cx)))
-        .children(picture.map(|path| painted(path, cx)))
-        .into_any_element()
+        .children(picture.map(|path| painted(path, cx)));
+    Some(step.into_any_element())
 }
 
 fn details(call: &ToolCall, pieces: &Pieces, cx: &App) -> gpui::Div {
@@ -227,94 +412,40 @@ fn details(call: &ToolCall, pieces: &Pieces, cx: &App) -> gpui::Div {
     let changes_file = matches!(call.name.as_str(), "edit_file" | "write_file");
     let detail = detail.map(|detail| match changes_file {
         true => change("detail", detail, pieces, cx),
-        false => Output::new("detail", detail.to_owned(), pieces).into_any_element(),
+        false => output("detail", detail.to_owned(), pieces, cx),
     });
     // A saved file and a visible picture need no further words.
     let obvious = |outcome: &&Outcome| {
         outcome.status == Status::Done && (changes_file || outcome.picture.is_some())
     };
-    let output = call.outcome.as_ref().filter(|outcome| !obvious(outcome));
-    let output = output.map(|outcome| {
+    let result = call.outcome.as_ref().filter(|outcome| !obvious(outcome));
+    let result = result.map(|outcome| {
         let shown: String = outcome.text.chars().take(MAX_OUTPUT).collect();
         let cut = shown.len() < outcome.text.len();
         v_flex()
             .gap_1()
-            .child(Output::new("output", shown, pieces))
+            .child(output("output", shown, pieces, cx))
             .when(cut, |output| {
                 output.child(Text::caption("The rest is not shown"))
             })
     });
     v_flex()
         .w_full()
-        .pt_1()
+        .py_1()
         .gap_2()
         .children(detail)
-        .children(output)
+        .children(result)
 }
 
-/// What a tool was given or has returned. Long text scrolls on its own.
-#[derive(IntoElement)]
-struct Output {
-    id: &'static str,
-    text: gpui::Stateful<gpui::Div>,
-}
-
-impl Output {
-    fn new(id: &'static str, text: String, pieces: &Pieces) -> Self {
-        Self {
-            id,
-            text: code_text("text", text, pieces),
-        }
-    }
-}
-
-impl RenderOnce for Output {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let handle = window.use_keyed_state(self.id, cx, |_, _| ScrollHandle::new());
-        let handle = handle.read(cx).clone();
-        let scrolled = handle.clone();
-        div()
-            .id(self.id)
-            .relative()
-            .w_full()
-            .rounded(RADIUS)
-            .bg(Theme::get(cx).colors.inset)
-            // The text has moved already. The chat follows only at its ends.
-            .on_scroll(move |event, window, cx| {
-                let delta = event.delta.pixel_delta(window.line_height()).y;
-                let before = scrolled.offset().y - delta;
-                if can_scroll(before, scrolled.max_offset().y, delta) {
-                    cx.stop_propagation();
-                }
-            })
-            .child(
-                self.text
-                    .max_h(px(320.))
-                    .overflow_y_scroll()
-                    .track_scroll(&handle)
-                    .px_3()
-                    .py_2(),
-            )
-            .child(
-                div()
-                    .not_selecting()
-                    .absolute()
-                    .top_0()
-                    .bottom_0()
-                    .right_0()
-                    .w(px(12.))
-                    .child(Scrollbar::new("scrollbar", handle)),
-            )
-    }
-}
-
-/// Whether text at this offset, which is negative below the top, can move on.
-fn can_scroll(offset: Pixels, max: Pixels, delta: Pixels) -> bool {
-    match delta {
-        delta if delta < px(0.) => offset > -max,
-        delta if delta > px(0.) => offset < px(0.),
-        _ => false,
-    }
+/// What a tool was given or has returned.
+fn output(id: &'static str, text: String, pieces: &Pieces, cx: &App) -> AnyElement {
+    let text = code_text(text, pieces).px_3().pt_2().pb_3();
+    div()
+        .w_full()
+        .rounded(RADIUS)
+        .bg(Theme::get(cx).colors.inset)
+        .child(Scroller::new(id, text).max_height(MAX_OUTPUT_HEIGHT))
+        .into_any_element()
 }
 
 fn approval(question: Question, cx: &mut Context<ChatView>) -> AnyElement {
@@ -417,12 +548,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_chat_scrolls_only_past_the_ends_of_an_output() {
-        let (up, down, max) = (px(60.), px(-60.), px(100.));
-        assert!(can_scroll(px(0.), max, down) && !can_scroll(px(0.), max, up));
-        assert!(can_scroll(px(-50.), max, down) && can_scroll(px(-50.), max, up));
-        assert!(!can_scroll(px(-100.), max, down) && can_scroll(px(-100.), max, up));
-        // Short text leaves the wheel to the chat.
-        assert!(!can_scroll(px(0.), px(0.), down));
+    fn times_are_short() {
+        let text = |seconds| duration(Duration::from_secs(seconds));
+        assert_eq!((text(0), text(59)), ("1 s".into(), "59 s".into()));
+        assert_eq!((text(60), text(125)), ("1 min".into(), "2 min 5 s".into()));
+        assert_eq!((text(3600), text(7260)), ("1 h".into(), "2 h 1 min".into()));
     }
 }

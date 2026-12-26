@@ -107,6 +107,8 @@ pub struct Request {
 pub enum Event {
     /// The next piece of the visible answer.
     Text(String),
+    /// The next piece of what the model thinks.
+    Thinking(String),
     /// Always the last event of a complete answer.
     Finished(Reply),
     /// Always the last event of an answer that broke off.

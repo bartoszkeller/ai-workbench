@@ -11,6 +11,8 @@ use serde_json::Value;
 use ureq::{Agent, http::Response};
 
 use super::{Event, ProviderError, Reply};
+#[cfg(test)]
+use crate::chat::Answer;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const LIST_TIMEOUT: Duration = Duration::from_secs(60);
@@ -23,8 +25,8 @@ pub type Headers = Vec<(&'static str, String)>;
 
 /// Turns the events of one protocol into an answer.
 pub trait Decoder: Send + 'static {
-    /// Reads one event and returns the visible text in it.
-    fn read(&mut self, event: Value) -> Result<Option<String>, ProviderError>;
+    /// Reads one event and returns the text and the thoughts in it.
+    fn read(&mut self, event: Value) -> Result<Vec<Event>, ProviderError>;
 
     /// Returns `None` if the answer is not complete.
     fn finish(self) -> Option<Reply>;
@@ -128,10 +130,10 @@ fn decode(
         }
         let event = serde_json::from_str(&event)
             .map_err(|error| ProviderError::Unexpected(error.to_string()))?;
-        if let Some(text) = decoder.read(event)?
-            && events.send_blocking(Event::Text(text)).is_err()
-        {
-            return Ok(None);
+        for piece in decoder.read(event)? {
+            if events.send_blocking(piece).is_err() {
+                return Ok(None);
+            }
         }
         if events.is_closed() {
             return Ok(None);
@@ -190,16 +192,20 @@ fn message_in(body: &[u8]) -> Option<String> {
     useful.then(|| text.chars().take(MAX_MESSAGE).collect())
 }
 
-/// Feeds recorded events to a decoder.
+/// Feeds recorded events to a decoder. The answer holds the text and thoughts.
 #[cfg(test)]
-pub fn replay(source: &str, decoder: impl Decoder) -> (String, Result<Reply, ProviderError>) {
+pub fn replay(source: &str, decoder: impl Decoder) -> (Answer, Result<Reply, ProviderError>) {
     let (sender, receiver) = async_channel::unbounded();
     let result = decode(source.as_bytes(), decoder, &sender).map(|reply| reply.unwrap());
-    let mut text = String::new();
-    while let Ok(Event::Text(piece)) = receiver.try_recv() {
-        text.push_str(&piece);
+    let mut answer = Answer::default();
+    while let Ok(event) = receiver.try_recv() {
+        match event {
+            Event::Text(piece) => answer.text.push_str(&piece),
+            Event::Thinking(piece) => answer.thinking.push_str(&piece),
+            Event::Finished(_) | Event::Failed(_) => break,
+        }
     }
-    (text, result)
+    (answer, result)
 }
 
 #[cfg(test)]

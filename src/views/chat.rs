@@ -21,7 +21,7 @@ use oxigen_ui::{
 };
 
 use super::{
-    entry::{self, AnswerPlace},
+    entry::{self, AnswerPlace, Written},
     selection::{NotSelecting, Pieces, Selection},
 };
 use crate::{
@@ -72,8 +72,8 @@ pub struct ChatView {
     attachments: Vec<Attachment>,
     list: ListState,
     /// The answers in parsed form, with the length of the text they came from.
-    parsed: HashMap<usize, (usize, Rc<Vec<Block>>)>,
-    /// The calls whose details are visible.
+    parsed: HashMap<(usize, Part), Parsed>,
+    /// The turns and steps whose details are visible.
     open: HashSet<String>,
     selection: Rc<RefCell<Selection>>,
     /// Where the pointer is while text is being selected.
@@ -83,6 +83,16 @@ pub struct ChatView {
     /// The width of the whole view when it was drawn last.
     width: Rc<Cell<Pixels>>,
     _subscriptions: [Subscription; 3],
+}
+
+/// Blocks with the length of the text they came from.
+type Parsed = (usize, Rc<Vec<Block>>);
+
+/// The parts of an answer that are written in Markdown.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Part {
+    Text,
+    Thinking,
 }
 
 impl EventEmitter<ChatRequest> for ChatView {}
@@ -144,13 +154,13 @@ impl ChatView {
         self.conversation.read(cx).is_working()
     }
 
-    pub fn is_open(&self, call: &str) -> bool {
-        self.open.contains(call)
+    pub fn is_open(&self, step: &str) -> bool {
+        self.open.contains(step)
     }
 
-    pub fn toggle(&mut self, call: &str, cx: &mut Context<Self>) {
-        if !self.open.remove(call) {
-            self.open.insert(call.to_owned());
+    pub fn toggle(&mut self, step: &str, cx: &mut Context<Self>) {
+        if !self.open.remove(step) {
+            self.open.insert(step.to_owned());
         }
         // The texts of the row are others now.
         self.selection.borrow_mut().clear();
@@ -183,11 +193,16 @@ impl ChatView {
 
     /// The selected text of the messages.
     fn selected(&self, cx: &App) -> Option<String> {
-        let entries = &self.conversation.read(cx).chat().entries;
+        let chat = self.conversation.read(cx).chat();
+        let entries = &chat.entries;
         self.selection.borrow().text(|row| match entries.get(row) {
             Some(Entry::User(prompt)) => prompt.text.clone(),
-            Some(Entry::Assistant(answer)) => answer.text.clone(),
-            None => String::new(),
+            Some(Entry::Assistant(answer))
+                if answer.calls.is_empty() || self.is_open(&entry::turn_key(&chat.turn(row))) =>
+            {
+                answer.text.clone()
+            }
+            Some(Entry::Assistant(_)) | None => String::new(),
         })
     }
 
@@ -460,12 +475,12 @@ impl ChatView {
     }
 
     /// Parses an answer again only if it has grown.
-    fn parsed(&mut self, ix: usize, text: &str) -> Rc<Vec<Block>> {
-        match self.parsed.get(&ix) {
+    fn parsed(&mut self, ix: usize, part: Part, text: &str) -> Rc<Vec<Block>> {
+        match self.parsed.get(&(ix, part)) {
             Some((length, blocks)) if *length == text.len() => blocks.clone(),
             _ => {
                 let blocks = Rc::new(markdown::parse(text));
-                self.parsed.insert(ix, (text.len(), blocks.clone()));
+                self.parsed.insert((ix, part), (text.len(), blocks.clone()));
                 blocks
             }
         }
@@ -476,20 +491,29 @@ impl ChatView {
         let last = chat.chat().entries.len();
         let working = chat.is_working();
         let entry = chat.chat().entries.get(ix).cloned();
+        let turn = chat.chat().turn(ix);
+        let begins = turn.entries.start == ix;
         let pieces = Pieces::new(ix, self.selection.clone());
         let content = match &entry {
-            Some(Entry::User(prompt)) => entry::prompt(ix, prompt, &pieces, cx),
+            Some(Entry::User(prompt)) => Some(entry::prompt(ix, prompt, &pieces, cx)),
             Some(Entry::Assistant(answer)) => {
-                let blocks = self.parsed(ix, &answer.text);
+                let text = self.parsed(ix, Part::Text, &answer.text);
+                let thinking = self.parsed(ix, Part::Thinking, &answer.thinking);
                 let is_last = ix + 1 == last;
                 let place = AnswerPlace {
                     ix,
                     complete: !is_last || !working,
                     last: is_last,
+                    turn,
                 };
-                entry::answer(place, answer, &blocks, &pieces, self, cx)
+                let written = Written { text, thinking };
+                entry::answer(place, answer, &written, &pieces, self, cx)
             }
-            None => self.progress(cx),
+            None => Some(self.progress(cx)),
+        };
+        // The steps of a closed turn take no room.
+        let Some(content) = content else {
+            return div().into_any_element();
         };
         div()
             .w_full()
@@ -498,6 +522,7 @@ impl ChatView {
                 _ if ix == 0 => 12.,
                 // A new question begins a new part of the chat.
                 Some(Entry::User(_)) => 28.,
+                Some(Entry::Assistant(_)) if !begins => 4.,
                 Some(Entry::Assistant(_)) | None => 16.,
             }))
             .child(div().w_full().max_w(COLUMN).mx_auto().child(content))
@@ -524,11 +549,10 @@ impl ChatView {
             Some(Entry::Assistant(answer)) => Some(answer),
             Some(Entry::User(_)) | None => None,
         };
-        // Growing text and running actions show by themselves that work goes on.
-        let visible = answer.is_some_and(|answer| {
-            let running = answer.calls.iter().any(|call| call.outcome.is_none());
-            running || (!answer.text.is_empty() && answer.calls.is_empty())
-        });
+        // Growing text and the line above the steps show that work goes on.
+        let entries = &chat.chat().entries;
+        let steps = chat.chat().turn(entries.len().saturating_sub(1)).has_steps;
+        let visible = steps || answer.is_some_and(|answer| !answer.text.is_empty());
         if chat.is_working() && !visible {
             return row
                 .child(

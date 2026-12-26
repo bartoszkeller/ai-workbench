@@ -1,7 +1,10 @@
 //! A chat in progress: asks the model, carries out what it wants to do and
 //! waits for approvals.
 
-use std::path::PathBuf;
+use std::{
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 
 use async_channel::Sender;
 use gpui::{AsyncApp, Context, Entity, EventEmitter, SharedString, Task, WeakEntity};
@@ -28,6 +31,8 @@ pub struct Conversation {
     shared: Shared,
     /// Dropping it stops the model and its actions.
     work: Option<Task<()>>,
+    /// Since when time counts as work. Waiting for the person does not.
+    busy_since: Option<Instant>,
     approval: Option<Approval>,
     problem: Option<Problem>,
 }
@@ -98,6 +103,7 @@ impl Conversation {
             chat,
             shared,
             work: None,
+            busy_since: None,
             approval: None,
             problem: None,
         }
@@ -109,6 +115,20 @@ impl Conversation {
 
     pub fn is_working(&self) -> bool {
         self.work.is_some()
+    }
+
+    /// The time of the current step, which is not part of the chat yet.
+    pub fn busy_for(&self) -> Duration {
+        self.busy_since.map_or(Duration::ZERO, |at| at.elapsed())
+    }
+
+    /// Adds the time of the current step to its answer.
+    fn count_time(&mut self) {
+        let busy = self.busy_for().as_millis();
+        self.busy_since = None;
+        if let Some(answer) = self.chat.answer_mut() {
+            answer.worked += u64::try_from(busy).unwrap_or(u64::MAX);
+        }
     }
 
     pub fn problem(&self) -> Option<&Problem> {
@@ -146,6 +166,7 @@ impl Conversation {
     pub fn stop(&mut self, cx: &mut Context<Self>) {
         self.work = None;
         self.approval = None;
+        self.count_time();
         self.chat.settle();
         self.changed(cx);
     }
@@ -171,6 +192,7 @@ impl Conversation {
         if let Some(approval) = self.approval.take() {
             // The other side is gone if the chat was stopped at the same time.
             approval.answer.try_send(decision).ok();
+            self.busy_since = Some(Instant::now());
             cx.notify();
         }
     }
@@ -217,6 +239,7 @@ impl Conversation {
             };
             // Fails only if the chat is gone.
             this.update(cx, |this, cx| {
+                this.count_time();
                 this.chat.settle();
                 this.chat.touch();
                 this.problem = problem;
@@ -267,8 +290,9 @@ impl Conversation {
         Some((connections.provider(&model.connection)?, model.model))
     }
 
-    fn append(&mut self, text: &str, cx: &mut Context<Self>) {
+    fn append(&mut self, thinking: &str, text: &str, cx: &mut Context<Self>) {
         if let Some(answer) = self.chat.answer_mut() {
+            answer.thinking.push_str(thinking);
             answer.text.push_str(text);
             cx.notify();
         }
@@ -313,6 +337,7 @@ impl Conversation {
             false if self.chat.access.allows(risk) => return None,
             false => Question::Permission(risk),
         };
+        self.count_time();
         let (answer, decision) = async_channel::bounded(1);
         self.approval = Some(Approval {
             call: id.to_owned(),
@@ -365,6 +390,8 @@ async fn work(this: &WeakEntity<Conversation>, cx: &mut AsyncApp) -> Result<(), 
 async fn answer(this: &WeakEntity<Conversation>, cx: &mut AsyncApp) -> Result<Reply, Halt> {
     let events = update(this, cx, |this, cx| {
         let events = this.request(cx)?;
+        this.count_time();
+        this.busy_since = Some(Instant::now());
         this.chat.entries.push(Entry::Assistant(Answer::default()));
         cx.notify();
         Ok(events)
@@ -375,18 +402,21 @@ async fn answer(this: &WeakEntity<Conversation>, cx: &mut AsyncApp) -> Result<Re
     };
     loop {
         let mut event = events.recv().await.map_err(|_| closed())?;
-        let mut text = String::new();
+        let (mut thinking, mut text) = (String::new(), String::new());
         // Everything that has arrived already is drawn at once.
-        while let Event::Text(piece) = &event {
-            text.push_str(piece);
+        while let Event::Text(piece) | Event::Thinking(piece) = &event {
+            match &event {
+                Event::Thinking(_) => thinking.push_str(piece),
+                _ => text.push_str(piece),
+            }
             match events.try_recv() {
                 Ok(next) => event = next,
                 Err(_) => break,
             }
         }
-        update(this, cx, |this, cx| this.append(&text, cx))?;
+        update(this, cx, |this, cx| this.append(&thinking, &text, cx))?;
         match event {
-            Event::Text(_) => {}
+            Event::Text(_) | Event::Thinking(_) => {}
             Event::Finished(reply) => return Ok(reply),
             Event::Failed(error) => return Err(Halt::Problem(error.into())),
         }

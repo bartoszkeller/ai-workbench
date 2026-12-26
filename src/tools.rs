@@ -325,7 +325,7 @@ impl Action {
             Action::List { folder } => (format!("List files in {folder}"), String::new()),
             Action::Read { file, .. } => (format!("Read {file}"), String::new()),
             Action::Search { place, pattern } => {
-                (format!("Search {place}"), pattern.as_str().to_owned())
+                (format!("Search {place} for {pattern}"), String::new())
             }
             Action::Change(change) => {
                 let file = &change.file;
@@ -335,7 +335,10 @@ impl Action {
                 };
                 (title, change.diff())
             }
-            Action::Run { command, .. } => ("Run a command".to_owned(), command.clone()),
+            Action::Run { command, .. } => {
+                let line = command.lines().next().unwrap_or_default();
+                (format!("Run {line}"), command.clone())
+            }
             Action::Picture { prompt } => ("Make a picture".to_owned(), prompt.clone()),
         };
         Preview { title, detail }

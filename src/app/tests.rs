@@ -508,3 +508,28 @@ fn the_default_model_for_pictures_is_used_unless_switched_off(cx: &mut TestAppCo
     assert_eq!(app.painted().len(), 1);
     assert!(app.chat(cx).read_with(cx, |chat, _| chat.needs_attention()));
 }
+
+#[gpui::test]
+fn thoughts_and_the_time_of_every_step_are_kept(cx: &mut TestAppContext) {
+    let project = tempfile::tempdir().unwrap();
+    let (app, cx) = open(cx);
+    app.work_in(project.path(), cx);
+    write(cx, "What is here?");
+    app.say(Event::Thinking("I should ".to_owned()), cx);
+    app.say(Event::Thinking("look.".to_owned()), cx);
+    std::thread::sleep(Duration::from_millis(5));
+    app.finish(vec![call("list_files", json!({}))], cx);
+    app.say(Event::Text("Nothing".to_owned()), cx);
+    app.finish(Vec::new(), cx);
+    let entries = app.entries(cx);
+    let Entry::Assistant(step) = &entries[1] else {
+        panic!("not an answer")
+    };
+    assert_eq!(step.thinking, "I should look.");
+    assert!(step.worked >= 5);
+    let turn = app
+        .chat(cx)
+        .read_with(cx, |chat, _| (chat.chat().turn(1), chat.busy_for()));
+    assert!(turn.0.has_steps && turn.0.entries == (1..3));
+    assert_eq!(turn.1, Duration::ZERO);
+}
