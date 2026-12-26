@@ -581,10 +581,10 @@ impl ChatView {
         })
     }
 
-    /// An empty chat, with the message field in the middle of the window.
-    fn start(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        if self.shared.connections.read(cx).all().is_empty() {
-            let start = EmptyState::new(
+    /// What an empty chat shows above the message field.
+    fn start(&self, cx: &mut Context<Self>) -> AnyElement {
+        let start = if self.shared.connections.read(cx).all().is_empty() {
+            EmptyState::new(
                 IconName::Plug,
                 "No models yet",
                 "Connect a service with its API key, or a server on this computer.",
@@ -593,23 +593,19 @@ impl ChatView {
                 Button::new("connect", "Add connection")
                     .primary()
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(ChatRequest::OpenSettings))),
-            );
-            return v_flex()
-                .size_full()
-                .justify_center()
-                .child(start)
-                .into_any_element();
-        }
-        v_flex()
-            .size_full()
-            .justify_center()
-            .gap_2()
-            .child(
-                h_flex()
-                    .justify_center()
-                    .child(Text::title("What do you want to work on?")),
             )
-            .child(self.composer(window, cx))
+        } else {
+            EmptyState::new(
+                IconName::Message,
+                "New chat",
+                "Choose a folder if the model should work with your files.",
+            )
+        };
+        v_flex()
+            .flex_1()
+            .min_h_0()
+            .justify_center()
+            .child(start)
             .into_any_element()
     }
 
@@ -897,11 +893,10 @@ impl Render for ChatView {
                 .absolute()
                 .size_full(),
             )
-            .map(|view| match begun {
-                true => view
-                    .child(self.messages(cx))
-                    .child(self.composer(window, cx)),
-                false => view.child(self.start(window, cx)),
+            .child(match begun {
+                true => self.messages(cx),
+                false => self.start(cx),
             })
+            .child(self.composer(window, cx))
     }
 }
