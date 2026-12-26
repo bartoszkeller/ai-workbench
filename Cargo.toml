@@ -1,0 +1,49 @@
+[package]
+name = "ai-workbench"
+description = "A desktop app for working with any AI model"
+version = "0.1.0"
+edition = "2024"
+authors = ["Bartosz Keller <142307983+bartoszkeller@users.noreply.github.com>"]
+license = "MIT"
+publish = false
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+unwrap_used = "warn"
+
+[dependencies]
+async-channel = "2.5"
+base64 = "0.23"
+directories = "6.0"
+gpui = "0.3.0"
+gpui_platform = { version = "0.3.0", features = ["font-kit", "wayland", "x11"] }
+ignore = "0.4"
+jiff = "1.1"
+oxigen-ui = { git = "https://github.com/Oxigen-Project/OxigenUI" }
+pulldown-cmark = { version = "0.13", default-features = false }
+regex = "1.13"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+similar = "3.3"
+ureq = "3.6"
+uuid = { version = "1.30", features = ["v4"] }
+
+[dev-dependencies]
+gpui = { version = "0.3.0", features = ["test-support"] }
+pollster = "0.4"
+tempfile = "3.27"
+
+# Dependencies are always optimized, so debug builds stay smooth.
+[profile.dev.package."*"]
+opt-level = 2
+debug = false
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
