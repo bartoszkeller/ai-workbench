@@ -5,7 +5,7 @@ use std::rc::Rc;
 use gpui::{
     AnyElement, App, ClipboardItem, ElementId, FontStyle, FontWeight, HighlightStyle,
     InteractiveElement, IntoElement, ParentElement, SharedString, StatefulInteractiveElement,
-    StrikethroughStyle, Styled, StyledText, UnderlineStyle, div, px,
+    StrikethroughStyle, Styled, StyledText, UnderlineStyle, div, prelude::FluentBuilder as _, px,
 };
 use oxigen_ui::{
     Button, Clickable, Divider, IconName, RADIUS, RADIUS_CARD, Sizable, Text, Theme, h_flex, v_flex,
@@ -200,6 +200,12 @@ fn code_block(
         .into_any_element()
 }
 
+/// Leaves the wheel to the chat instead of turning it into a move sideways.
+fn sideways<E: Styled>(mut element: E) -> E {
+    element.style().restrict_scroll_to_axis = Some(true);
+    element
+}
+
 /// Lines of code that scroll sideways instead of wrapping.
 pub fn code_text(
     id: impl Into<ElementId>,
@@ -210,6 +216,7 @@ pub fn code_text(
         .id(id)
         .w_full()
         .overflow_x_scroll()
+        .map(sideways)
         .whitespace_nowrap()
         .font_family(CODE_FONT)
         // audit: allow(raw-text-size) the type ramp has no monospaced step
@@ -248,6 +255,7 @@ pub fn change(id: impl Into<ElementId>, diff: &str, pieces: &Pieces, cx: &App) -
         .rounded(RADIUS)
         .bg(colors.inset)
         .overflow_x_scroll()
+        .map(sideways)
         .whitespace_nowrap()
         .font_family(CODE_FONT)
         // audit: allow(raw-text-size) the type ramp has no monospaced step

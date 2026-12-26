@@ -4,12 +4,12 @@ use std::path::Path;
 
 use gpui::{
     AnyElement, App, ClickEvent, ClipboardItem, Context, InteractiveElement, IntoElement,
-    ObjectFit, ParentElement, SharedString, StatefulInteractiveElement, Styled, StyledImage, div,
-    img, prelude::*, px, relative,
+    ObjectFit, ParentElement, Pixels, RenderOnce, ScrollHandle, SharedString,
+    StatefulInteractiveElement, Styled, StyledImage, Window, div, img, prelude::*, px, relative,
 };
 use oxigen_ui::{
-    Button, Clickable, Icon, IconName, InteractiveExt, RADIUS, RADIUS_CARD, Sizable, Spinner,
-    SurfaceExt, Text, Theme, h_flex, v_flex,
+    Button, Clickable, Icon, IconName, InteractiveExt, RADIUS, RADIUS_CARD, Scrollbar, Sizable,
+    Spinner, SurfaceExt, Text, Theme, h_flex, v_flex,
 };
 
 use super::{
@@ -174,8 +174,8 @@ fn call(
         }),
     };
     let picture = call.outcome.as_ref().and_then(|o| o.picture.as_deref());
-    // A finished step is only a line. It becomes a card when it shows something.
-    let card = open || picture.is_some();
+    // Only a question is a card. What other steps show is as wide as the chat.
+    let card = waits;
     let header = h_flex()
         .id("header")
         .not_selecting()
@@ -186,7 +186,8 @@ fn call(
         .when(card, |header| header.px_3())
         // Lines up the icon with the text above, and still leaves room on hover.
         .when(!card, |header| {
-            header.mx(px(-8.)).px_2().text_color(colors.text_muted)
+            let header = header.mx(px(-8.)).px_2();
+            header.when(!open, |header| header.text_color(colors.text_muted))
         })
         .gap(px(10.))
         .rounded(RADIUS)
@@ -212,22 +213,21 @@ fn call(
         .w_full()
         .when(card, |step| step.surface(cx))
         .child(header)
-        .when(open, |card| card.child(details(call, pieces, cx)))
+        .when(open, |step| {
+            step.child(details(call, pieces, cx).when(card, |details| details.px_3().pb_3()))
+        })
         .children(question.map(|question| approval(question, cx)))
         .children(picture.map(|path| painted(path, cx)))
         .into_any_element()
 }
 
-fn details(call: &ToolCall, pieces: &Pieces, cx: &App) -> AnyElement {
+fn details(call: &ToolCall, pieces: &Pieces, cx: &App) -> gpui::Div {
     let detail = call.preview.as_ref().map(|preview| preview.detail.as_str());
     let detail = detail.filter(|detail| !detail.is_empty());
     let changes_file = matches!(call.name.as_str(), "edit_file" | "write_file");
     let detail = detail.map(|detail| match changes_file {
         true => change("detail", detail, pieces, cx),
-        false => div()
-            .id("detail")
-            .child(boxed(code_text("text", detail.to_owned(), pieces), cx))
-            .into_any_element(),
+        false => Output::new("detail", detail.to_owned(), pieces).into_any_element(),
     });
     // A saved file and a visible picture need no further words.
     let obvious = |outcome: &&Outcome| {
@@ -239,29 +239,82 @@ fn details(call: &ToolCall, pieces: &Pieces, cx: &App) -> AnyElement {
         let cut = shown.len() < outcome.text.len();
         v_flex()
             .gap_1()
-            .child(boxed(code_text("output", shown, pieces), cx))
+            .child(Output::new("output", shown, pieces))
             .when(cut, |output| {
                 output.child(Text::caption("The rest is not shown"))
             })
     });
     v_flex()
         .w_full()
-        .px_3()
-        .pb_3()
         .pt_1()
         .gap_2()
         .children(detail)
         .children(output)
-        .into_any_element()
 }
 
-fn boxed(text: gpui::Stateful<gpui::Div>, cx: &App) -> gpui::Stateful<gpui::Div> {
-    text.max_h(px(320.))
-        .overflow_y_scroll()
-        .px_3()
-        .py_2()
-        .rounded(RADIUS)
-        .bg(Theme::get(cx).colors.inset)
+/// What a tool was given or has returned. Long text scrolls on its own.
+#[derive(IntoElement)]
+struct Output {
+    id: &'static str,
+    text: gpui::Stateful<gpui::Div>,
+}
+
+impl Output {
+    fn new(id: &'static str, text: String, pieces: &Pieces) -> Self {
+        Self {
+            id,
+            text: code_text("text", text, pieces),
+        }
+    }
+}
+
+impl RenderOnce for Output {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let handle = window.use_keyed_state(self.id, cx, |_, _| ScrollHandle::new());
+        let handle = handle.read(cx).clone();
+        let scrolled = handle.clone();
+        div()
+            .id(self.id)
+            .relative()
+            .w_full()
+            .rounded(RADIUS)
+            .bg(Theme::get(cx).colors.inset)
+            // The text has moved already. The chat follows only at its ends.
+            .on_scroll(move |event, window, cx| {
+                let delta = event.delta.pixel_delta(window.line_height()).y;
+                let before = scrolled.offset().y - delta;
+                if can_scroll(before, scrolled.max_offset().y, delta) {
+                    cx.stop_propagation();
+                }
+            })
+            .child(
+                self.text
+                    .max_h(px(320.))
+                    .overflow_y_scroll()
+                    .track_scroll(&handle)
+                    .px_3()
+                    .py_2(),
+            )
+            .child(
+                div()
+                    .not_selecting()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .right_0()
+                    .w(px(12.))
+                    .child(Scrollbar::new("scrollbar", handle)),
+            )
+    }
+}
+
+/// Whether text at this offset, which is negative below the top, can move on.
+fn can_scroll(offset: Pixels, max: Pixels, delta: Pixels) -> bool {
+    match delta {
+        delta if delta < px(0.) => offset > -max,
+        delta if delta > px(0.) => offset < px(0.),
+        _ => false,
+    }
 }
 
 fn approval(question: Question, cx: &mut Context<ChatView>) -> AnyElement {
@@ -307,8 +360,7 @@ fn painted(path: &Path, cx: &mut Context<ChatView>) -> AnyElement {
     let saved = path.to_owned();
     v_flex()
         .not_selecting()
-        .px_3()
-        .pb_3()
+        .pt_1()
         .gap_2()
         .items_start()
         .child(
@@ -357,5 +409,20 @@ fn status(status: Status) -> Option<(IconName, &'static str)> {
         Status::Failed => Some((IconName::TriangleAlert, "Failed")),
         Status::Declined => Some((IconName::Ban, "Declined")),
         Status::Stopped => Some((IconName::Stop, "Stopped")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_chat_scrolls_only_past_the_ends_of_an_output() {
+        let (up, down, max) = (px(60.), px(-60.), px(100.));
+        assert!(can_scroll(px(0.), max, down) && !can_scroll(px(0.), max, up));
+        assert!(can_scroll(px(-50.), max, down) && can_scroll(px(-50.), max, up));
+        assert!(!can_scroll(px(-100.), max, down) && can_scroll(px(-100.), max, up));
+        // Short text leaves the wheel to the chat.
+        assert!(!can_scroll(px(0.), px(0.), down));
     }
 }
