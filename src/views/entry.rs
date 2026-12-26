@@ -13,7 +13,7 @@ use gpui::{
 };
 use oxigen_ui::{
     Button, Clickable, Icon, IconName, InteractiveExt, RADIUS, RADIUS_CARD, Sizable, Spinner,
-    SurfaceExt, Text, Theme, h_flex, v_flex,
+    SurfaceExt, Text, Theme, Tooltip, h_flex, v_flex,
 };
 
 use super::{
@@ -31,6 +31,8 @@ use crate::{
 /// Longer output is shown in part. The model has read all of it.
 const MAX_OUTPUT: usize = 6000;
 const PICTURE_HEIGHT: Pixels = px(320.);
+/// The element group of a picture and its button.
+const PICTURE: &str = "picture";
 
 /// A message of the person, on the right and at most half as wide as an answer.
 pub fn prompt(ix: usize, prompt: &Prompt, pieces: &Pieces, cx: &App) -> AnyElement {
@@ -505,42 +507,72 @@ fn pictures(paths: &[PathBuf], cx: &mut Context<ChatView>) -> Option<AnyElement>
 
 fn painted(ix: usize, path: &Path, cx: &mut Context<ChatView>) -> AnyElement {
     let shown = path.to_owned();
-    let saved = path.to_owned();
-    v_flex()
+    let picture = div()
+        .id("open")
+        .max_w_full()
+        .overflow_hidden()
+        .rounded(RADIUS)
+        .aria_label("Open the picture")
+        .interactive(cx)
+        .on_click(move |_, _, cx| cx.open_with_system(&shown))
+        .child(
+            img(path.to_owned())
+                // The width follows from it. A width in percent would win over
+                // the height, and cover what is below.
+                .h(PICTURE_HEIGHT)
+                .max_w_full()
+                .rounded(RADIUS)
+                .object_fit(ObjectFit::ScaleDown),
+        );
+    // Only as wide as the picture, which has the button in its corner.
+    let frame = div()
+        .group(PICTURE)
+        .relative()
+        .max_w_full()
+        // Known before the file is loaded, so the chat does not jump.
+        .h(PICTURE_HEIGHT)
+        .child(picture)
+        .child(download(path, cx));
+    h_flex()
         .id(("picture", ix))
         .not_selecting()
         .w_full()
         .pt_1()
-        .gap_2()
-        .items_start()
-        .child(
-            div()
-                .id("open")
-                .max_w_full()
-                // Known before the file is loaded, so the chat does not jump.
-                .h(PICTURE_HEIGHT)
-                .overflow_hidden()
-                .rounded(RADIUS)
-                .aria_label("Open the picture")
-                .interactive(cx)
-                .on_click(move |_, _, cx| cx.open_with_system(&shown))
-                .child(
-                    img(path.to_owned())
-                        // The width follows from it. A width in percent would
-                        // win over the height, and cover what is below.
-                        .h(PICTURE_HEIGHT)
-                        .max_w_full()
-                        .rounded(RADIUS)
-                        .object_fit(ObjectFit::ScaleDown),
-                ),
-        )
-        .child(
-            Button::new("save", "Save as…")
-                .small()
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.save_picture(saved.clone(), window, cx);
-                })),
-        )
+        .child(frame)
+        .into_any_element()
+}
+
+/// A round button that appears while the pointer is over the picture.
+fn download(path: &Path, cx: &mut Context<ChatView>) -> AnyElement {
+    let colors = Theme::get(cx).colors;
+    let path = path.to_owned();
+    h_flex()
+        .id("download")
+        .role(gpui::Role::Button)
+        .aria_label("Download")
+        .tooltip(Tooltip::text("Download"))
+        .absolute()
+        .top_2()
+        .right_2()
+        .size(px(32.))
+        .justify_center()
+        .rounded_full()
+        .border_1()
+        .border_color(colors.border)
+        .bg(colors.surface)
+        .cursor_pointer()
+        .opacity(0.)
+        .group_hover(PICTURE, |style| style.opacity(1.))
+        .hover(|style| style.bg(colors.inset))
+        .tab_index(0)
+        // The keyboard reaches it without a pointer.
+        .focus_visible(|style| style.opacity(1.).border_color(colors.focus_ring))
+        .on_click(cx.listener(move |this, _, window, cx| {
+            // A click on the picture itself opens it.
+            cx.stop_propagation();
+            this.save_picture(path.clone(), window, cx);
+        }))
+        .child(Icon::new(IconName::Download).size(px(16.)))
         .into_any_element()
 }
 
