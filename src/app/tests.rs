@@ -4,7 +4,10 @@ use std::{
 };
 
 use async_channel::{Receiver, Sender};
-use gpui::{ClipboardItem, Image, ImageFormat, TestAppContext, VisualTestContext};
+use gpui::{
+    ClipboardItem, Image, ImageFormat, InputEvent as _, Modifiers, MouseButton, MouseMoveEvent,
+    MouseUpEvent, TestAppContext, VisualTestContext, point,
+};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -369,4 +372,44 @@ fn a_pasted_picture_is_sent(cx: &mut TestAppContext) {
     assert_eq!(file.kind.picture_type(), Some("image/png"));
     assert_eq!(std::fs::read(&file.path).unwrap(), png);
     assert_eq!(app.requests(), 1);
+}
+
+#[gpui::test]
+fn text_of_several_messages_can_be_copied(cx: &mut TestAppContext) {
+    let (app, cx) = open(cx);
+    write(cx, "Question");
+    app.say(Event::Text("First\n\nSecond".to_owned()), cx);
+    app.finish(Vec::new(), cx);
+    let copied = |cx: &mut VisualTestContext| {
+        cx.simulate_keystrokes(shortcut!("c"));
+        cx.read_from_clipboard().and_then(|item| item.text())
+    };
+    let size = cx.update(|window, _| window.viewport_size());
+    let (top, bottom) = (
+        point(px(250.), px(46.)),
+        point(size.width - px(8.), px(400.)),
+    );
+    cx.simulate_mouse_down(top, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_move(bottom, MouseButton::Left, Modifiers::default());
+    // Both arrive before the next frame.
+    cx.update(|window, cx| {
+        let up = MouseUpEvent {
+            button: MouseButton::Left,
+            position: bottom,
+            modifiers: Modifiers::default(),
+            click_count: 1,
+        };
+        window.dispatch_event(up.to_platform_input(), cx);
+        let back = MouseMoveEvent {
+            position: top,
+            ..MouseMoveEvent::default()
+        };
+        window.dispatch_event(back.to_platform_input(), cx);
+    });
+    assert_eq!(copied(cx).as_deref(), Some("Question\n\nFirst\n\nSecond"));
+    cx.write_to_clipboard(ClipboardItem::new_string("old".to_owned()));
+    cx.simulate_click(top, Modifiers::default());
+    assert_eq!(copied(cx).as_deref(), Some("old"));
+    cx.simulate_keystrokes(shortcut!("a"));
+    assert_eq!(copied(cx).as_deref(), Some("Question\n\nFirst\n\nSecond"));
 }

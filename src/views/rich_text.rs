@@ -1,15 +1,17 @@
 //! Draws Markdown, code and changes of files.
 
+use std::rc::Rc;
+
 use gpui::{
     AnyElement, App, ClipboardItem, ElementId, FontStyle, FontWeight, HighlightStyle,
-    InteractiveElement, InteractiveText, IntoElement, ParentElement, RenderOnce, SharedString,
-    StatefulInteractiveElement, StrikethroughStyle, Styled, StyledText, UnderlineStyle, Window,
-    div, px,
+    InteractiveElement, IntoElement, ParentElement, SharedString, StatefulInteractiveElement,
+    StrikethroughStyle, Styled, StyledText, UnderlineStyle, div, px,
 };
 use oxigen_ui::{
-    Button, Clickable, Divider, IconName, RADIUS, Sizable, Text, Theme, h_flex, v_flex,
+    Button, Clickable, Divider, IconName, RADIUS, RADIUS_CARD, Sizable, Text, Theme, h_flex, v_flex,
 };
 
+use super::selection::{NotSelecting, Pieces, SelectableText};
 use crate::markdown::{Block, Emphasis, Rich};
 
 /// Present on every installation of the system.
@@ -25,12 +27,17 @@ pub const CODE_FONT: &str = if cfg!(windows) {
 const MAX_CHANGE_LINES: usize = 300;
 
 /// Draws parsed Markdown. The id has to be unique in the window.
-pub fn markdown(id: impl Into<SharedString>, blocks: &[Block], cx: &App) -> AnyElement {
+pub fn markdown(
+    id: impl Into<SharedString>,
+    blocks: &[Block],
+    pieces: &Pieces,
+    cx: &App,
+) -> AnyElement {
     let id = id.into();
     let blocks = blocks
         .iter()
         .enumerate()
-        .map(|(ix, block)| draw(format!("{id}-{ix}").into(), block, cx));
+        .map(|(ix, block)| draw(format!("{id}-{ix}").into(), block, pieces, cx));
     v_flex()
         .w_full()
         .min_w_0()
@@ -39,27 +46,31 @@ pub fn markdown(id: impl Into<SharedString>, blocks: &[Block], cx: &App) -> AnyE
         .into_any_element()
 }
 
-fn draw(id: SharedString, block: &Block, cx: &App) -> AnyElement {
+fn draw(id: SharedString, block: &Block, pieces: &Pieces, cx: &App) -> AnyElement {
     let colors = Theme::get(cx).colors;
     match block {
-        Block::Text(rich) => rich_text(id, rich, cx),
+        Block::Text(rich) => rich_text(rich, pieces, cx).into_any_element(),
         Block::Heading(rich) => div()
             .pt_1()
             // audit: allow(raw-text-size) a heading in an answer is only a little larger than its text
             .text_size(px(15.))
             .line_height(px(21.))
             .font_weight(FontWeight::SEMIBOLD)
-            .child(rich_text(id, rich, cx))
+            .child(rich_text(rich, pieces, cx))
             .into_any_element(),
         Block::Code { language, text } => {
-            CodeBlock::new(id, language.clone(), text.clone()).into_any_element()
+            code_block(id, language.clone(), text.clone(), pieces, cx)
         }
         Block::List { first, items } => {
+            let depth = pieces.depth.get();
+            pieces.depth.set(depth + 1);
             let rows = items.iter().enumerate().map(|(ix, item)| {
                 let mark = match first {
                     Some(first) => format!("{}.", first + ix as u64),
                     None => "•".to_owned(),
                 };
+                let copied = if first.is_some() { &mark } else { "-" };
+                pieces.separate(format!("\n{}{copied} ", "  ".repeat(depth)));
                 h_flex()
                     .items_start()
                     .gap_2()
@@ -70,46 +81,44 @@ fn draw(id: SharedString, block: &Block, cx: &App) -> AnyElement {
                             .text_color(colors.text_muted)
                             .child(mark),
                     )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(markdown(format!("{id}-{ix}"), item, cx)),
-                    )
+                    .child(div().flex_1().min_w_0().child(markdown(
+                        format!("{id}-{ix}"),
+                        item,
+                        pieces,
+                        cx,
+                    )))
             });
-            v_flex().gap_1().children(rows).into_any_element()
+            let list = v_flex().gap_1().children(rows).into_any_element();
+            pieces.depth.set(depth);
+            list
         }
         Block::Quote(blocks) => div()
             .pl_3()
             .border_l_1()
             .border_color(colors.border_strong)
             .text_color(colors.text_muted)
-            .child(markdown(id, blocks, cx))
+            .child(markdown(id, blocks, pieces, cx))
             .into_any_element(),
         Block::Table { head, rows } => {
-            let row = |name: String, cells: &[Rich]| {
+            let row = |cells: &[Rich]| {
                 let cells = cells.iter().enumerate().map(|(ix, cell)| {
-                    div().flex_1().min_w(px(60.)).child(rich_text(
-                        format!("{name}-{ix}").into(),
-                        cell,
-                        cx,
-                    ))
+                    pieces.separate(if ix == 0 { "\n" } else { "\t" });
+                    let cell = rich_text(cell, pieces, cx);
+                    div().flex_1().min_w(px(60.)).child(cell)
                 });
                 h_flex().items_start().gap_3().py(px(6.)).children(cells)
             };
-            let head = row(format!("{id}-head"), head).font_weight(FontWeight::SEMIBOLD);
-            let rows = rows.iter().enumerate().map(|(ix, cells)| {
-                row(format!("{id}-{ix}"), cells)
-                    .border_t_1()
-                    .border_color(colors.border)
-            });
+            let head = row(head).font_weight(FontWeight::SEMIBOLD);
+            let rows = rows
+                .iter()
+                .map(|cells| row(cells).border_t_1().border_color(colors.border));
             v_flex().child(head).children(rows).into_any_element()
         }
         Block::Rule => Divider::horizontal().into_any_element(),
     }
 }
 
-fn rich_text(id: SharedString, rich: &Rich, cx: &App) -> AnyElement {
+fn rich_text(rich: &Rich, pieces: &Pieces, cx: &App) -> SelectableText {
     let colors = Theme::get(cx).colors;
     let style = |emphasis: &Emphasis| HighlightStyle {
         color: emphasis.link.then_some(colors.accent),
@@ -139,18 +148,13 @@ fn rich_text(id: SharedString, rich: &Rich, cx: &App) -> AnyElement {
     let text = StyledText::new(rich.text.clone())
         .with_highlights(styles)
         .with_font_family_overrides(code);
-    if rich.links.is_empty() {
-        return text.into_any_element();
-    }
-    let (ranges, addresses): (Vec<_>, Vec<_>) = rich.links.iter().cloned().unzip();
-    InteractiveText::new(id, text)
-        .on_click(ranges, move |ix, _, cx| {
-            // Other addresses could start programs.
-            if let Some(address) = addresses.get(ix).filter(|address| is_web(address)) {
-                cx.open_url(address);
-            }
-        })
-        .into_any_element()
+    // Other addresses could start programs.
+    let links = rich.links.iter().filter(|(_, address)| is_web(address));
+    pieces.styled(
+        rich.text.clone().into(),
+        text,
+        Rc::new(links.cloned().collect()),
+    )
 }
 
 fn is_web(address: &str) -> bool {
@@ -160,49 +164,47 @@ fn is_web(address: &str) -> bool {
 }
 
 /// Code with its language and a button that copies it.
-#[derive(IntoElement)]
-struct CodeBlock {
+fn code_block(
     id: SharedString,
     language: String,
     text: String,
-}
-
-impl CodeBlock {
-    fn new(id: SharedString, language: String, text: String) -> Self {
-        Self { id, language, text }
-    }
-}
-
-impl RenderOnce for CodeBlock {
-    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
-        let colors = Theme::get(cx).colors;
-        let code = self.text.clone();
-        let copy = Button::icon_only("copy", IconName::Copy, "Copy")
-            .small()
-            .on_click(move |_, _, cx| {
-                cx.write_to_clipboard(ClipboardItem::new_string(code.clone()));
-            });
-        v_flex()
-            .id(self.id)
-            .w_full()
-            .rounded(RADIUS)
-            .bg(colors.inset)
-            .child(
-                h_flex()
-                    .pl_3()
-                    .pr_1()
-                    .pt_1()
-                    .child(div().flex_1().child(Text::caption(self.language)))
-                    .child(copy),
-            )
-            .child(code_text("code", self.text).px_3().pb_3())
-    }
+    pieces: &Pieces,
+    cx: &App,
+) -> AnyElement {
+    let colors = Theme::get(cx).colors;
+    let code = text.clone();
+    let copy = Button::icon_only("copy", IconName::Copy, "Copy")
+        .small()
+        .on_click(move |_, _, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(code.clone()));
+        });
+    v_flex()
+        .id(id)
+        .w_full()
+        .rounded(RADIUS_CARD)
+        .border_1()
+        .border_color(colors.border)
+        .bg(colors.surface)
+        .child(
+            h_flex()
+                .not_selecting()
+                .pl_3()
+                .pr_1()
+                .py_1()
+                .border_b_1()
+                .border_color(colors.border)
+                .child(div().flex_1().child(Text::caption(language)))
+                .child(copy),
+        )
+        .child(code_text("code", text, pieces).p_3())
+        .into_any_element()
 }
 
 /// Lines of code that scroll sideways instead of wrapping.
 pub fn code_text(
     id: impl Into<ElementId>,
     text: impl Into<SharedString>,
+    pieces: &Pieces,
 ) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
@@ -213,18 +215,19 @@ pub fn code_text(
         // audit: allow(raw-text-size) the type ramp has no monospaced step
         .text_size(px(12.))
         .line_height(px(18.))
-        .child(text.into())
+        .child(pieces.plain(text))
 }
 
 /// The lines of a change, added and removed ones on their own color.
-pub fn change(id: impl Into<ElementId>, diff: &str, cx: &App) -> AnyElement {
+pub fn change(id: impl Into<ElementId>, diff: &str, pieces: &Pieces, cx: &App) -> AnyElement {
     let colors = Theme::get(cx).colors;
     let total = diff.lines().count();
     let rows = diff.lines().take(MAX_CHANGE_LINES).map(|line| {
-        let row = div().min_w_full().px_3().child(match line {
+        pieces.separate("\n");
+        let row = div().min_w_full().px_3().child(pieces.plain(match line {
             "" => " ".to_owned(),
             line => line.replace('\t', "    "),
-        });
+        }));
         match line.as_bytes().first() {
             Some(b'+') => row.bg(colors.success.opacity(0.13)),
             Some(b'-') => row.bg(colors.danger.opacity(0.13)),

@@ -391,9 +391,12 @@ impl Workbench {
             })
             .collect();
         let palette = cx.new(|cx| CommandPalette::new(commands, window, cx));
-        let closing = cx.subscribe(&palette, |this, _, _: &DismissEvent, cx| {
+        let closing = cx.subscribe_in(&palette, window, |this, _, _: &DismissEvent, window, cx| {
             if let Some(desk) = this.desk() {
                 desk.palette = None;
+                if let Place::Chat(view) = &desk.place {
+                    view.update(cx, |view, cx| view.write_next(window, cx));
+                }
             }
             cx.notify();
         });

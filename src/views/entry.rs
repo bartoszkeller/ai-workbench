@@ -5,7 +5,7 @@ use std::path::Path;
 use gpui::{
     AnyElement, App, ClickEvent, ClipboardItem, Context, InteractiveElement, IntoElement,
     ObjectFit, ParentElement, SharedString, StatefulInteractiveElement, Styled, StyledImage, div,
-    img, prelude::*, px,
+    img, prelude::*, px, relative,
 };
 use oxigen_ui::{
     Button, Clickable, Icon, IconName, InteractiveExt, RADIUS, RADIUS_CARD, Sizable, Spinner,
@@ -15,6 +15,7 @@ use oxigen_ui::{
 use super::{
     chat::ChatView,
     rich_text::{change, code_text, markdown},
+    selection::{NotSelecting, Pieces},
 };
 use crate::{
     chat::{Answer, Attachment, Outcome, Prompt, Status, ToolCall},
@@ -24,14 +25,15 @@ use crate::{
 /// Longer output is shown in part. The model has read all of it.
 const MAX_OUTPUT: usize = 6000;
 
-pub fn prompt(ix: usize, prompt: &Prompt, cx: &App) -> AnyElement {
+/// A message of the person, on the right and at most half as wide as an answer.
+pub fn prompt(ix: usize, prompt: &Prompt, pieces: &Pieces, cx: &App) -> AnyElement {
     let files = prompt.attachments.iter().enumerate();
     let files: Vec<_> = files.map(|(ix, file)| attachment(ix, file, cx)).collect();
-    v_flex()
+    let bubble = v_flex()
         .id(("prompt", ix))
-        .w_full()
-        .px_4()
-        .py_3()
+        .max_w(relative(0.5))
+        .px_3()
+        .py_2()
         .gap_2()
         .rounded(RADIUS_CARD)
         .bg(Theme::get(cx).colors.inset)
@@ -39,8 +41,12 @@ pub fn prompt(ix: usize, prompt: &Prompt, cx: &App) -> AnyElement {
             entry.child(h_flex().flex_wrap().gap_2().children(files))
         })
         .when(!prompt.text.is_empty(), |entry| {
-            entry.child(prompt.text.clone())
-        })
+            entry.child(pieces.plain(prompt.text.clone()))
+        });
+    h_flex()
+        .w_full()
+        .justify_end()
+        .child(bubble)
         .into_any_element()
 }
 
@@ -94,12 +100,16 @@ pub fn answer(
     place: AnswerPlace,
     answer: &Answer,
     blocks: &[Block],
+    pieces: &Pieces,
     view: &ChatView,
     cx: &mut Context<ChatView>,
 ) -> AnyElement {
     let ix = place.ix;
-    let calls: Vec<_> = answer.calls.iter().map(|c| call(c, view, cx)).collect();
     let has_text = !answer.text.is_empty();
+    // The order here is the order in a copy.
+    let text = has_text.then(|| markdown(format!("answer-{ix}"), blocks, pieces, cx));
+    let calls = answer.calls.iter();
+    let calls: Vec<_> = calls.map(|c| call(c, pieces, view, cx)).collect();
     // Between two steps of a task, buttons would only interrupt the text.
     let tools = (has_text && place.complete && answer.calls.is_empty()).then(|| {
         let text = answer.text.clone();
@@ -114,21 +124,29 @@ pub fn answer(
                 .on_click(cx.listener(|this, _, _, cx| this.retry(cx)))
         });
         // Lines up the icons with the text.
-        h_flex().ml(px(-6.)).gap_1().child(copy).children(again)
+        h_flex()
+            .not_selecting()
+            .ml(px(-6.))
+            .gap_1()
+            .child(copy)
+            .children(again)
     });
     v_flex()
         .id(("answer", ix))
         .w_full()
         .gap_2()
-        .when(has_text, |entry| {
-            entry.child(markdown(format!("answer-{ix}"), blocks, cx))
-        })
+        .children(text)
         .children(calls)
         .children(tools)
         .into_any_element()
 }
 
-fn call(call: &ToolCall, view: &ChatView, cx: &mut Context<ChatView>) -> AnyElement {
+fn call(
+    call: &ToolCall,
+    pieces: &Pieces,
+    view: &ChatView,
+    cx: &mut Context<ChatView>,
+) -> AnyElement {
     let waits = view.waits_for_approval(&call.id, cx);
     let open = waits || view.is_open(&call.id);
     let colors = Theme::get(cx).colors;
@@ -153,13 +171,21 @@ fn call(call: &ToolCall, view: &ChatView, cx: &mut Context<ChatView>) -> AnyElem
                 .into_any_element()
         }),
     };
+    let picture = call.outcome.as_ref().and_then(|o| o.picture.as_deref());
+    // A finished step is only a line. It becomes a card when it shows something.
+    let card = open || picture.is_some();
     let header = h_flex()
         .id("header")
+        .not_selecting()
         .role(gpui::Role::Button)
         .aria_label(title.clone())
         .aria_expanded(open)
         .min_h(px(34.))
-        .px_3()
+        .when(card, |header| header.px_3())
+        // Lines up the icon with the text above, and still leaves room on hover.
+        .when(!card, |header| {
+            header.mx(px(-8.)).px_2().text_color(colors.text_muted)
+        })
         .gap(px(10.))
         .rounded(RADIUS)
         .child(Icon::new(icon(&call.name)).color(colors.text_muted))
@@ -179,27 +205,26 @@ fn call(call: &ToolCall, view: &ChatView, cx: &mut Context<ChatView>) -> AnyElem
                     .color(colors.text_muted),
                 )
         });
-    let picture = call.outcome.as_ref().and_then(|o| o.picture.as_deref());
     v_flex()
         .id(SharedString::from(format!("call-{}", call.id)))
         .w_full()
-        .surface(cx)
+        .when(card, |step| step.surface(cx))
         .child(header)
-        .when(open, |card| card.child(details(call, cx)))
+        .when(open, |card| card.child(details(call, pieces, cx)))
         .children(waits.then(|| approval(cx)))
         .children(picture.map(|path| painted(path, cx)))
         .into_any_element()
 }
 
-fn details(call: &ToolCall, cx: &App) -> AnyElement {
+fn details(call: &ToolCall, pieces: &Pieces, cx: &App) -> AnyElement {
     let detail = call.preview.as_ref().map(|preview| preview.detail.as_str());
     let detail = detail.filter(|detail| !detail.is_empty());
     let changes_file = matches!(call.name.as_str(), "edit_file" | "write_file");
     let detail = detail.map(|detail| match changes_file {
-        true => change("detail", detail, cx),
+        true => change("detail", detail, pieces, cx),
         false => div()
             .id("detail")
-            .child(boxed(code_text("text", detail.to_owned()), cx))
+            .child(boxed(code_text("text", detail.to_owned(), pieces), cx))
             .into_any_element(),
     });
     // A saved file and a visible picture need no further words.
@@ -212,7 +237,7 @@ fn details(call: &ToolCall, cx: &App) -> AnyElement {
         let cut = shown.len() < outcome.text.len();
         v_flex()
             .gap_1()
-            .child(boxed(code_text("output", shown), cx))
+            .child(boxed(code_text("output", shown, pieces), cx))
             .when(cut, |output| {
                 output.child(Text::caption("The rest is not shown"))
             })
@@ -239,6 +264,7 @@ fn boxed(text: gpui::Stateful<gpui::Div>, cx: &App) -> gpui::Stateful<gpui::Div>
 
 fn approval(cx: &mut Context<ChatView>) -> AnyElement {
     h_flex()
+        .not_selecting()
         .px_3()
         .pb_3()
         .gap_2()
@@ -265,6 +291,7 @@ fn painted(path: &Path, cx: &mut Context<ChatView>) -> AnyElement {
     let shown = path.to_owned();
     let saved = path.to_owned();
     v_flex()
+        .not_selecting()
         .px_3()
         .pb_3()
         .gap_2()
