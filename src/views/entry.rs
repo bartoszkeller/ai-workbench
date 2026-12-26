@@ -1,0 +1,319 @@
+//! The entries of a chat.
+
+use std::path::Path;
+
+use gpui::{
+    AnyElement, App, ClickEvent, ClipboardItem, Context, InteractiveElement, IntoElement,
+    ObjectFit, ParentElement, SharedString, StatefulInteractiveElement, Styled, StyledImage, div,
+    img, prelude::*, px,
+};
+use oxigen_ui::{
+    Button, Clickable, Icon, IconName, InteractiveExt, RADIUS, RADIUS_CARD, Sizable, Spinner,
+    SurfaceExt, Text, Theme, h_flex, v_flex,
+};
+
+use super::{
+    chat::ChatView,
+    rich_text::{change, code_text, markdown},
+};
+use crate::{
+    chat::{Answer, Attachment, Outcome, Prompt, Status, ToolCall},
+    markdown::Block,
+};
+
+/// Longer output is shown in part. The model has read all of it.
+const MAX_OUTPUT: usize = 6000;
+
+pub fn prompt(ix: usize, prompt: &Prompt, cx: &App) -> AnyElement {
+    let files = prompt.attachments.iter().enumerate();
+    let files: Vec<_> = files.map(|(ix, file)| attachment(ix, file, cx)).collect();
+    v_flex()
+        .id(("prompt", ix))
+        .w_full()
+        .px_4()
+        .py_3()
+        .gap_2()
+        .rounded(RADIUS_CARD)
+        .bg(Theme::get(cx).colors.inset)
+        .when(!files.is_empty(), |entry| {
+            entry.child(h_flex().flex_wrap().gap_2().children(files))
+        })
+        .when(!prompt.text.is_empty(), |entry| {
+            entry.child(prompt.text.clone())
+        })
+        .into_any_element()
+}
+
+/// A file that belongs to a message. Pictures are shown, others are named.
+pub fn attachment(ix: usize, file: &Attachment, cx: &App) -> AnyElement {
+    let colors = Theme::get(cx).colors;
+    if file.kind.picture_type().is_some() {
+        let path = file.path.clone();
+        return div()
+            .id(("file", ix))
+            .aria_label(file.name.clone())
+            .interactive(cx)
+            .on_click(move |_, _, cx| cx.open_with_system(&path))
+            .child(
+                img(file.path.clone())
+                    .h(px(72.))
+                    .max_w(px(160.))
+                    .rounded(RADIUS)
+                    .object_fit(ObjectFit::Contain),
+            )
+            .into_any_element();
+    }
+    h_flex()
+        .id(("file", ix))
+        .h(px(26.))
+        .max_w(px(220.))
+        .px_2()
+        .gap(px(6.))
+        .rounded(RADIUS)
+        .border_1()
+        .border_color(colors.border)
+        .child(
+            Icon::new(IconName::FileText)
+                .size(px(14.))
+                .color(colors.text_muted),
+        )
+        .child(Text::new(file.name.clone()).truncate())
+        .into_any_element()
+}
+
+/// What an answer needs to know about its place in the chat.
+pub struct AnswerPlace {
+    pub ix: usize,
+    /// Nothing is added to the answer any more.
+    pub complete: bool,
+    /// It can be given again.
+    pub last: bool,
+}
+
+pub fn answer(
+    place: AnswerPlace,
+    answer: &Answer,
+    blocks: &[Block],
+    view: &ChatView,
+    cx: &mut Context<ChatView>,
+) -> AnyElement {
+    let ix = place.ix;
+    let calls: Vec<_> = answer.calls.iter().map(|c| call(c, view, cx)).collect();
+    let has_text = !answer.text.is_empty();
+    // Between two steps of a task, buttons would only interrupt the text.
+    let tools = (has_text && place.complete && answer.calls.is_empty()).then(|| {
+        let text = answer.text.clone();
+        let copy = Button::icon_only("copy", IconName::Copy, "Copy")
+            .small()
+            .on_click(move |_, _, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+            });
+        let again = place.last.then(|| {
+            Button::icon_only("again", IconName::Refresh, "Answer again")
+                .small()
+                .on_click(cx.listener(|this, _, _, cx| this.retry(cx)))
+        });
+        // Lines up the icons with the text.
+        h_flex().ml(px(-6.)).gap_1().child(copy).children(again)
+    });
+    v_flex()
+        .id(("answer", ix))
+        .w_full()
+        .gap_2()
+        .when(has_text, |entry| {
+            entry.child(markdown(format!("answer-{ix}"), blocks, cx))
+        })
+        .children(calls)
+        .children(tools)
+        .into_any_element()
+}
+
+fn call(call: &ToolCall, view: &ChatView, cx: &mut Context<ChatView>) -> AnyElement {
+    let waits = view.waits_for_approval(&call.id, cx);
+    let open = waits || view.is_open(&call.id);
+    let colors = Theme::get(cx).colors;
+    let title = match &call.preview {
+        Some(preview) => preview.title.clone(),
+        None => call.name.replace('_', " "),
+    };
+    let status = match &call.outcome {
+        None if waits || !view.is_working(cx) => None,
+        None => Some(Spinner::new().size(px(14.)).into_any_element()),
+        Some(outcome) => status(outcome.status).map(|(icon, name)| {
+            let color = match outcome.status {
+                Status::Failed => colors.warning,
+                Status::Done | Status::Declined | Status::Stopped => colors.text_muted,
+            };
+            h_flex()
+                .flex_none()
+                .gap(px(6.))
+                .text_color(colors.text_muted)
+                .child(Icon::new(icon).size(px(14.)).color(color))
+                .child(name)
+                .into_any_element()
+        }),
+    };
+    let header = h_flex()
+        .id("header")
+        .role(gpui::Role::Button)
+        .aria_label(title.clone())
+        .aria_expanded(open)
+        .min_h(px(34.))
+        .px_3()
+        .gap(px(10.))
+        .rounded(RADIUS)
+        .child(Icon::new(icon(&call.name)).color(colors.text_muted))
+        .child(div().flex_1().min_w_0().truncate().child(title))
+        .children(status)
+        .when(!waits, |header| {
+            let id = call.id.clone();
+            header
+                .hover(|style| style.bg(colors.hover))
+                .interactive(cx)
+                .on_click(cx.listener(move |this, _, _, cx| this.toggle(&id, cx)))
+                .child(
+                    Icon::new(match open {
+                        true => IconName::ChevronUp,
+                        false => IconName::ChevronDown,
+                    })
+                    .color(colors.text_muted),
+                )
+        });
+    let picture = call.outcome.as_ref().and_then(|o| o.picture.as_deref());
+    v_flex()
+        .id(SharedString::from(format!("call-{}", call.id)))
+        .w_full()
+        .surface(cx)
+        .child(header)
+        .when(open, |card| card.child(details(call, cx)))
+        .children(waits.then(|| approval(cx)))
+        .children(picture.map(|path| painted(path, cx)))
+        .into_any_element()
+}
+
+fn details(call: &ToolCall, cx: &App) -> AnyElement {
+    let detail = call.preview.as_ref().map(|preview| preview.detail.as_str());
+    let detail = detail.filter(|detail| !detail.is_empty());
+    let changes_file = matches!(call.name.as_str(), "edit_file" | "write_file");
+    let detail = detail.map(|detail| match changes_file {
+        true => change("detail", detail, cx),
+        false => div()
+            .id("detail")
+            .child(boxed(code_text("text", detail.to_owned()), cx))
+            .into_any_element(),
+    });
+    // A saved file and a visible picture need no further words.
+    let obvious = |outcome: &&Outcome| {
+        outcome.status == Status::Done && (changes_file || outcome.picture.is_some())
+    };
+    let output = call.outcome.as_ref().filter(|outcome| !obvious(outcome));
+    let output = output.map(|outcome| {
+        let shown: String = outcome.text.chars().take(MAX_OUTPUT).collect();
+        let cut = shown.len() < outcome.text.len();
+        v_flex()
+            .gap_1()
+            .child(boxed(code_text("output", shown), cx))
+            .when(cut, |output| {
+                output.child(Text::caption("The rest is not shown"))
+            })
+    });
+    v_flex()
+        .w_full()
+        .px_3()
+        .pb_3()
+        .pt_1()
+        .gap_2()
+        .children(detail)
+        .children(output)
+        .into_any_element()
+}
+
+fn boxed(text: gpui::Stateful<gpui::Div>, cx: &App) -> gpui::Stateful<gpui::Div> {
+    text.max_h(px(320.))
+        .overflow_y_scroll()
+        .px_3()
+        .py_2()
+        .rounded(RADIUS)
+        .bg(Theme::get(cx).colors.inset)
+}
+
+fn approval(cx: &mut Context<ChatView>) -> AnyElement {
+    h_flex()
+        .px_3()
+        .pb_3()
+        .gap_2()
+        .justify_end()
+        .child(
+            Button::new("decline", "Decline")
+                .on_click(cx.listener(|this, _, _, cx| this.decide(false, cx))),
+        )
+        .child(
+            Button::new("allow", "Allow")
+                .primary()
+                .on_click(cx.listener(|this, click: &ClickEvent, _, cx| {
+                    // The next question can appear under the pointer, so a double
+                    // click must not answer it unread.
+                    if click.click_count() < 2 {
+                        this.decide(true, cx);
+                    }
+                })),
+        )
+        .into_any_element()
+}
+
+fn painted(path: &Path, cx: &mut Context<ChatView>) -> AnyElement {
+    let shown = path.to_owned();
+    let saved = path.to_owned();
+    v_flex()
+        .px_3()
+        .pb_3()
+        .gap_2()
+        .items_start()
+        .child(
+            div()
+                .id("picture")
+                .w_full()
+                // Known before the file is loaded, so the chat does not jump.
+                .h(px(320.))
+                .aria_label("Open the picture")
+                .interactive(cx)
+                .on_click(move |_, _, cx| cx.open_with_system(&shown))
+                .child(
+                    img(path.to_owned())
+                        .size_full()
+                        .rounded(RADIUS)
+                        .object_fit(ObjectFit::ScaleDown),
+                ),
+        )
+        .child(
+            Button::new("save", "Save as…")
+                .small()
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.save_picture(saved.clone(), window, cx);
+                })),
+        )
+        .into_any_element()
+}
+
+fn icon(tool: &str) -> IconName {
+    match tool {
+        "list_files" => IconName::Folder,
+        "read_file" => IconName::FileText,
+        "search" => IconName::Search,
+        "edit_file" => IconName::Edit,
+        "write_file" => IconName::FilePlus,
+        "run_command" => IconName::Terminal,
+        "generate_image" => IconName::Image,
+        _ => IconName::Wrench,
+    }
+}
+
+/// Success is the normal state and needs no mark.
+fn status(status: Status) -> Option<(IconName, &'static str)> {
+    match status {
+        Status::Done => None,
+        Status::Failed => Some((IconName::TriangleAlert, "Failed")),
+        Status::Declined => Some((IconName::Ban, "Declined")),
+        Status::Stopped => Some((IconName::Stop, "Stopped")),
+    }
+}

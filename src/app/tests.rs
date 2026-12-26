@@ -1,0 +1,372 @@
+use std::{
+    path::Path,
+    sync::{Arc, Mutex},
+};
+
+use async_channel::{Receiver, Sender};
+use gpui::{ClipboardItem, Image, ImageFormat, TestAppContext, VisualTestContext};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+use super::*;
+use crate::{
+    access::AccessMode,
+    chat::{Answer, ConnectionId, Entry, Status, ToolCall},
+    provider::{Event, ModelInfo, Provider, ProviderError, Reply, Request, Stop},
+    store::{Connection, Protocol},
+};
+
+/// A service whose answers are written by the test.
+#[derive(Default)]
+struct Double {
+    asked: Mutex<Vec<(Request, Sender<Event>)>>,
+}
+
+impl Provider for Double {
+    fn models(&self) -> Result<Vec<ModelInfo>, ProviderError> {
+        Ok(vec![ModelInfo::named("small"), ModelInfo::named("large")])
+    }
+
+    fn stream(&self, request: Request) -> Receiver<Event> {
+        let (sender, receiver) = async_channel::unbounded();
+        self.asked.lock().unwrap().push((request, sender));
+        receiver
+    }
+
+    fn picture(&self, _: &str, _: &str) -> Result<Vec<u8>, ProviderError> {
+        Err(ProviderError::Unexpected("No pictures here".to_owned()))
+    }
+}
+
+struct App {
+    data: TempDir,
+    model: Arc<Double>,
+    workbench: Entity<Workbench>,
+}
+
+/// Opens the window with two models, of which "small" is chosen.
+fn open(cx: &mut TestAppContext) -> (App, &mut VisualTestContext) {
+    cx.update(|cx| {
+        oxigen_ui::init(cx);
+        bind_keys(cx);
+    });
+    let data = tempfile::tempdir().unwrap();
+    let store = Store::new(data.path().to_owned());
+    let (workbench, cx) = cx.add_window_view(|window, cx| Workbench::new(store, window, cx));
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    let model = Arc::new(Double::default());
+    let app = App {
+        data,
+        model,
+        workbench,
+    };
+    let id = ConnectionId::random();
+    let connection = Connection {
+        id: id.clone(),
+        name: "Double".to_owned(),
+        protocol: Protocol::OpenAi,
+        url: String::new(),
+    };
+    let shared = app.shared(cx);
+    let double = app.model.clone();
+    shared
+        .connections
+        .update(cx, |all, cx| all.add_double(connection, double, cx));
+    let small = ModelRef {
+        connection: id,
+        model: "small".to_owned(),
+    };
+    app.workbench
+        .update(cx, |this, cx| this.set_model(ModelUse::Chat, small, cx));
+    cx.run_until_parked();
+    (app, cx)
+}
+
+impl App {
+    fn shared(&self, cx: &mut VisualTestContext) -> Shared {
+        self.workbench
+            .update(cx, |this, _| this.desk().unwrap().shared.clone())
+    }
+
+    fn chat(&self, cx: &mut VisualTestContext) -> Entity<Conversation> {
+        self.workbench
+            .update(cx, |this, cx| this.desk().unwrap().current(cx).unwrap())
+    }
+
+    fn entries(&self, cx: &mut VisualTestContext) -> Vec<Entry> {
+        let chat = self.chat(cx);
+        chat.read_with(cx, |chat, _| chat.chat().entries.clone())
+    }
+
+    fn last_answer(&self, cx: &mut VisualTestContext) -> Answer {
+        match self.entries(cx).pop() {
+            Some(Entry::Assistant(answer)) => answer,
+            other => panic!("not an answer: {other:?}"),
+        }
+    }
+
+    fn listed(&self, cx: &mut VisualTestContext) -> usize {
+        self.workbench
+            .update(cx, |this, _| this.desk().unwrap().chats.len())
+    }
+
+    fn saved(&self) -> Vec<Chat> {
+        let store = Store::new(self.data.path().to_owned());
+        store.load().unwrap().chats
+    }
+
+    fn requests(&self) -> usize {
+        self.model.asked.lock().unwrap().len()
+    }
+
+    /// Lets the model say something.
+    fn say(&self, event: Event, cx: &mut VisualTestContext) {
+        let sender = self.model.asked.lock().unwrap().last().unwrap().1.clone();
+        // Nobody listens after a stop.
+        sender.try_send(event).ok();
+        cx.run_until_parked();
+    }
+
+    fn finish(&self, calls: Vec<ToolCall>, cx: &mut VisualTestContext) {
+        let reply = Reply {
+            calls,
+            blocks: None,
+            stop: Stop::Complete,
+        };
+        self.say(Event::Finished(reply), cx);
+    }
+
+    fn work_in(&self, folder: &Path, cx: &mut VisualTestContext) {
+        self.chat(cx)
+            .update(cx, |chat, cx| chat.set_project(Some(folder.to_owned()), cx));
+    }
+
+    fn decide(&self, allowed: bool, cx: &mut VisualTestContext) {
+        self.chat(cx)
+            .update(cx, |chat, cx| chat.decide(allowed, cx));
+        cx.run_until_parked();
+    }
+}
+
+fn write(cx: &mut VisualTestContext, text: &str) {
+    cx.simulate_input(text);
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+}
+
+fn call(name: &str, arguments: Value) -> ToolCall {
+    ToolCall::new("1".to_owned(), name.to_owned(), arguments.to_string())
+}
+
+#[gpui::test]
+fn an_answer_arrives_in_pieces_and_is_saved(cx: &mut TestAppContext) {
+    let (app, cx) = open(cx);
+    assert_eq!(app.listed(cx), 0);
+    write(cx, "Hello");
+    assert_eq!((app.requests(), app.listed(cx)), (1, 1));
+    app.say(Event::Text("Good ".to_owned()), cx);
+    app.say(Event::Text("morning".to_owned()), cx);
+    assert_eq!(app.last_answer(cx).text, "Good morning");
+    assert!(app.chat(cx).read_with(cx, |chat, _| chat.is_working()));
+    app.finish(Vec::new(), cx);
+    assert!(!app.chat(cx).read_with(cx, |chat, _| chat.is_working()));
+    let saved = app.saved();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].entries, app.entries(cx));
+}
+
+#[gpui::test]
+fn enter_sends_and_shift_enter_breaks_the_line(cx: &mut TestAppContext) {
+    let (app, cx) = open(cx);
+    cx.write_to_clipboard(ClipboardItem::new_string("three".to_owned()));
+    cx.simulate_input("one");
+    cx.simulate_keystrokes("shift-enter");
+    cx.simulate_input("two ");
+    cx.simulate_keystrokes(shortcut!("v"));
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    let entries = app.entries(cx);
+    let Entry::User(prompt) = &entries[0] else {
+        panic!("not a prompt")
+    };
+    assert_eq!(prompt.text, "one\ntwo three");
+}
+
+#[gpui::test]
+fn a_change_waits_for_the_person(cx: &mut TestAppContext) {
+    let project = tempfile::tempdir().unwrap();
+    let file = project.path().join("note.txt");
+    let change = || {
+        vec![call(
+            "write_file",
+            json!({ "path": "note.txt", "text": "hi" }),
+        )]
+    };
+    let (app, cx) = open(cx);
+    app.work_in(project.path(), cx);
+    write(cx, "Write a note");
+    app.finish(change(), cx);
+    assert!(app.chat(cx).read_with(cx, |chat, _| chat.needs_attention()));
+    assert!(!file.exists());
+    app.decide(false, cx);
+    assert!(!file.exists());
+    // The model hears about it and may go on.
+    assert_eq!(app.requests(), 2);
+    app.finish(change(), cx);
+    app.decide(true, cx);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "hi");
+    assert_eq!(app.requests(), 3);
+}
+
+#[gpui::test]
+fn a_freer_mode_approves_what_is_waiting(cx: &mut TestAppContext) {
+    let project = tempfile::tempdir().unwrap();
+    let (app, cx) = open(cx);
+    app.work_in(project.path(), cx);
+    write(cx, "Write a note");
+    let arguments = json!({ "path": "note.txt", "text": "hi" });
+    app.finish(vec![call("write_file", arguments)], cx);
+    app.chat(cx).update(cx, |chat, cx| {
+        chat.set_access(AccessMode::EditFreely, cx);
+    });
+    cx.run_until_parked();
+    assert!(project.path().join("note.txt").exists());
+}
+
+#[gpui::test]
+fn stopping_ends_open_actions(cx: &mut TestAppContext) {
+    let project = tempfile::tempdir().unwrap();
+    let (app, cx) = open(cx);
+    app.work_in(project.path(), cx);
+    write(cx, "Write a note");
+    let arguments = json!({ "path": "note.txt", "text": "hi" });
+    app.finish(vec![call("write_file", arguments)], cx);
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    let chat = app.chat(cx);
+    assert!(!chat.read_with(cx, |chat, _| chat.is_working() || chat.needs_attention()));
+    let answer = app.last_answer(cx);
+    let outcome = answer.calls[0].outcome.as_ref().unwrap();
+    assert_ne!(outcome.status, Status::Done);
+    assert!(!project.path().join("note.txt").exists());
+}
+
+#[gpui::test]
+fn a_failed_answer_can_be_asked_for_again(cx: &mut TestAppContext) {
+    let (app, cx) = open(cx);
+    write(cx, "Hello");
+    app.say(Event::Text("Half".to_owned()), cx);
+    app.say(
+        Event::Failed(ProviderError::Unreachable("Offline".to_owned())),
+        cx,
+    );
+    let chat = app.chat(cx);
+    assert!(chat.read_with(cx, |chat, _| chat.problem().unwrap().can_retry));
+    chat.update(cx, |chat, cx| chat.retry(cx));
+    cx.run_until_parked();
+    app.say(Event::Text("Whole".to_owned()), cx);
+    app.finish(Vec::new(), cx);
+    assert_eq!(app.entries(cx).len(), 2);
+    assert_eq!(app.last_answer(cx).text, "Whole");
+    assert!(chat.read_with(cx, |chat, _| chat.problem().is_none()));
+}
+
+#[gpui::test]
+fn a_deleted_chat_can_be_brought_back(cx: &mut TestAppContext) {
+    let (app, cx) = open(cx);
+    write(cx, "Hello");
+    app.finish(Vec::new(), cx);
+    let chat = app.saved().remove(0);
+    cx.dispatch_action(DeleteChat);
+    cx.run_until_parked();
+    assert_eq!((app.listed(cx), app.saved().len()), (0, 0));
+    for _ in 0..2 {
+        app.workbench.update_in(cx, |this, window, cx| {
+            this.restore(chat.clone(), window, cx);
+        });
+    }
+    cx.run_until_parked();
+    assert_eq!(app.listed(cx), 1);
+    assert_eq!(app.saved(), [chat]);
+}
+
+#[gpui::test]
+fn a_chat_can_be_renamed(cx: &mut TestAppContext) {
+    let (app, cx) = open(cx);
+    write(cx, "Hello");
+    app.finish(Vec::new(), cx);
+    cx.simulate_keystrokes("f2");
+    cx.run_until_parked();
+    cx.simulate_input("Greeting");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(app.saved()[0].title, "Greeting");
+}
+
+#[gpui::test]
+fn the_palette_chooses_the_model(cx: &mut TestAppContext) {
+    let (app, cx) = open(cx);
+    cx.simulate_keystrokes(shortcut!("m"));
+    cx.run_until_parked();
+    cx.simulate_input("large");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    let chat = app.chat(cx);
+    let model = chat.read_with(cx, |chat, _| chat.chat().model.clone().unwrap());
+    assert_eq!(model.model, "large");
+    let settings = app.shared(cx).settings;
+    let next = settings.read_with(cx, |settings, _| settings.model.clone());
+    assert_eq!(next, Some(model));
+    write(cx, "Hello");
+    assert_eq!(app.model.asked.lock().unwrap()[0].0.model.id, "large");
+}
+
+#[gpui::test]
+fn every_chat_goes_on_while_another_one_is_open(cx: &mut TestAppContext) {
+    let (app, cx) = open(cx);
+    write(cx, "First");
+    let first = app.chat(cx);
+    cx.simulate_keystrokes(shortcut!("n"));
+    cx.run_until_parked();
+    assert_ne!(app.chat(cx), first);
+    app.say(Event::Text("Still here".to_owned()), cx);
+    app.finish(Vec::new(), cx);
+    let entries = first.read_with(cx, |chat, _| chat.chat().entries.clone());
+    assert!(matches!(&entries[1], Entry::Assistant(answer) if answer.text == "Still here"));
+}
+
+#[gpui::test]
+fn an_unsent_message_stays(cx: &mut TestAppContext) {
+    let (app, cx) = open(cx);
+    write(cx, "First");
+    app.finish(Vec::new(), cx);
+    let first = app.chat(cx);
+    cx.simulate_keystrokes(shortcut!("n"));
+    cx.simulate_input("Half a thou");
+    app.workbench
+        .update_in(cx, |this, window, cx| this.show(first, window, cx));
+    cx.simulate_keystrokes(shortcut!("n"));
+    write(cx, "ght");
+    let entries = app.entries(cx);
+    assert!(matches!(&entries[0], Entry::User(prompt) if prompt.text == "Half a thought"));
+}
+
+#[gpui::test]
+fn a_pasted_picture_is_sent(cx: &mut TestAppContext) {
+    let (app, cx) = open(cx);
+    let png = b"\x89PNG\r\n\x1a\n".to_vec();
+    let picture = Image::from_bytes(ImageFormat::Png, png.clone());
+    cx.write_to_clipboard(ClipboardItem::new_image(&picture));
+    cx.simulate_keystrokes(shortcut!("v"));
+    cx.run_until_parked();
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    let Some(Entry::User(prompt)) = app.entries(cx).into_iter().next() else {
+        panic!("nothing was sent")
+    };
+    let file = &prompt.attachments[0];
+    assert_eq!(file.kind.picture_type(), Some("image/png"));
+    assert_eq!(std::fs::read(&file.path).unwrap(), png);
+    assert_eq!(app.requests(), 1);
+}
