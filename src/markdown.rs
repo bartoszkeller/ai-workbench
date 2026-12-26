@@ -159,6 +159,14 @@ impl Reader<'_> {
             Event::End(TagEnd::Emphasis) => self.emphasis.italic = false,
             Event::Start(Tag::Strikethrough) => self.emphasis.struck = true,
             Event::End(TagEnd::Strikethrough) => self.emphasis.struck = false,
+            // Models pretend to embed a picture that the chat shows by itself.
+            Event::Start(Tag::Image { dest_url, .. }) if dest_url.starts_with("data:") => {
+                let _ = self
+                    .events
+                    .by_ref()
+                    .find(|event| matches!(event, Event::End(TagEnd::Image)));
+            }
+            Event::Html(tag) | Event::InlineHtml(tag) if embeds_data(&tag) => {}
             Event::Start(Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. }) => {
                 self.emphasis.link = true;
                 self.link = Some((rich.text.len(), dest_url.into_string()));
@@ -187,6 +195,11 @@ impl Reader<'_> {
             _ => {}
         }
     }
+}
+
+fn embeds_data(tag: &str) -> bool {
+    let tag = tag.trim_start().to_ascii_lowercase();
+    tag.starts_with("<img") && tag.contains("data:")
 }
 
 impl Rich {
@@ -274,5 +287,18 @@ mod tests {
             parse(&source[..end]);
         }
         assert!(parse("").is_empty());
+    }
+
+    #[test]
+    fn embedded_data_is_not_shown() {
+        for source in [
+            "A cat:\n\n<img src=\"data:image/png;base64,...\" />",
+            "A cat:\n\n![cat](data:image/png;base64,AAAA)",
+        ] {
+            let blocks = parse(source);
+            let words: String = blocks.iter().map(text).collect();
+            assert_eq!(words, "A cat:");
+        }
+        assert_eq!(text(&parse("a <b>c</b>")[0]), "a <b>c</b>");
     }
 }

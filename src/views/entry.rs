@@ -1,11 +1,15 @@
 //! The entries of a chat.
 
-use std::{path::Path, rc::Rc, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    rc::Rc,
+    time::Duration,
+};
 
 use gpui::{
     AnyElement, App, ClickEvent, ClipboardItem, Context, InteractiveElement, IntoElement,
-    ObjectFit, ParentElement, SharedString, StatefulInteractiveElement, Styled, StyledImage, div,
-    img, prelude::*, px, relative,
+    ObjectFit, ParentElement, Pixels, SharedString, StatefulInteractiveElement, Styled,
+    StyledImage, div, img, prelude::*, px, relative,
 };
 use oxigen_ui::{
     Button, Clickable, Icon, IconName, InteractiveExt, RADIUS, RADIUS_CARD, Sizable, Spinner,
@@ -26,6 +30,7 @@ use crate::{
 
 /// Longer output is shown in part. The model has read all of it.
 const MAX_OUTPUT: usize = 6000;
+const PICTURE_HEIGHT: Pixels = px(320.);
 
 /// A message of the person, on the right and at most half as wide as an answer.
 pub fn prompt(ix: usize, prompt: &Prompt, pieces: &Pieces, cx: &App) -> AnyElement {
@@ -97,6 +102,8 @@ pub struct AnswerPlace {
     /// It can be given again.
     pub last: bool,
     pub turn: Turn,
+    /// What the whole turn has made, if this is its last answer.
+    pub pictures: Vec<PathBuf>,
 }
 
 /// The parsed texts of an answer.
@@ -133,8 +140,13 @@ pub fn answer(
     }
     let is_step = !answer.calls.is_empty();
     let has_text = !answer.text.is_empty() && (open || !is_step);
-    if has_text && open && !is_step {
+    let mut pictures = pictures(&place.pictures, cx);
+    if open && !is_step && (has_text || pictures.is_some()) {
         parts.push(rule(cx).w_full().my_1().into_any_element());
+    }
+    // They belong to the answer. Without one yet, they follow the steps.
+    if !is_step {
+        parts.extend(pictures.take());
     }
     if has_text {
         let written_text = markdown(format!("answer-{ix}"), &written.text, pieces, cx);
@@ -145,6 +157,7 @@ pub fn answer(
     }
     let calls = answer.calls.iter();
     parts.extend(calls.filter_map(|c| call(ix, c, open, pieces, view, cx)));
+    parts.extend(pictures);
     // Between two steps of a task, buttons would only interrupt the text.
     if has_text && place.complete && !is_step {
         parts.push(answer_tools(&answer.text, place.last, cx));
@@ -348,7 +361,7 @@ fn title(call: &ToolCall) -> String {
     }
 }
 
-/// A tool call. In a closed turn, only questions and pictures are visible.
+/// A tool call. In a closed turn, only questions are visible.
 fn call(
     ix: usize,
     call: &ToolCall,
@@ -359,12 +372,8 @@ fn call(
 ) -> Option<AnyElement> {
     let question = view.question(&call.id, cx);
     let waits = question.is_some();
-    let picture = call.outcome.as_ref().and_then(|o| o.picture.as_deref());
-    let step = v_flex()
-        .id(SharedString::from(format!("call-{}", call.id)))
-        .w_full();
     if !turn_open && !waits {
-        return picture.map(|path| step.child(painted(path, cx)).into_any_element());
+        return None;
     }
     // Some services use the same ids in every answer.
     let key = format!("call-{ix}-{}", call.id);
@@ -394,15 +403,16 @@ fn call(
         open,
         key: (!waits).then_some(key),
     };
-    let step = step
+    let step = v_flex()
+        .id(SharedString::from(format!("call-{}", call.id)))
+        .w_full()
         // Only a question is a card. What other steps show is as wide as the chat.
         .when(waits, |step| step.surface(cx).pt_1())
         .child(header.draw(cx).when(waits, |header| header.px_3()))
         .when(open, |step| {
             step.child(details(call, pieces, cx).when(waits, |details| details.px_3().pb_3()))
         })
-        .children(question.map(|question| approval(question, cx)))
-        .children(picture.map(|path| painted(path, cx)));
+        .children(question.map(|question| approval(question, cx)));
     Some(step.into_any_element())
 }
 
@@ -486,26 +496,40 @@ fn allow(cx: &mut Context<ChatView>) -> Button {
         }))
 }
 
-fn painted(path: &Path, cx: &mut Context<ChatView>) -> AnyElement {
+fn pictures(paths: &[PathBuf], cx: &mut Context<ChatView>) -> Option<AnyElement> {
+    let pictures = paths.iter().enumerate();
+    let pictures: Vec<_> = pictures.map(|(ix, path)| painted(ix, path, cx)).collect();
+    let column = v_flex().w_full().gap_3().children(pictures);
+    (!paths.is_empty()).then(|| column.into_any_element())
+}
+
+fn painted(ix: usize, path: &Path, cx: &mut Context<ChatView>) -> AnyElement {
     let shown = path.to_owned();
     let saved = path.to_owned();
     v_flex()
+        .id(("picture", ix))
         .not_selecting()
+        .w_full()
         .pt_1()
         .gap_2()
         .items_start()
         .child(
             div()
-                .id("picture")
-                .w_full()
+                .id("open")
+                .max_w_full()
                 // Known before the file is loaded, so the chat does not jump.
-                .h(px(320.))
+                .h(PICTURE_HEIGHT)
+                .overflow_hidden()
+                .rounded(RADIUS)
                 .aria_label("Open the picture")
                 .interactive(cx)
                 .on_click(move |_, _, cx| cx.open_with_system(&shown))
                 .child(
                     img(path.to_owned())
-                        .size_full()
+                        // The width follows from it. A width in percent would
+                        // win over the height, and cover what is below.
+                        .h(PICTURE_HEIGHT)
+                        .max_w_full()
                         .rounded(RADIUS)
                         .object_fit(ObjectFit::ScaleDown),
                 ),

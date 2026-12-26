@@ -492,6 +492,7 @@ impl ChatView {
         let working = chat.is_working();
         let entry = chat.chat().entries.get(ix).cloned();
         let turn = chat.chat().turn(ix);
+        let pictures = chat.chat().pictures(&turn);
         let begins = turn.entries.start == ix;
         let pieces = Pieces::new(ix, self.selection.clone());
         let content = match &entry {
@@ -504,6 +505,10 @@ impl ChatView {
                     ix,
                     complete: !is_last || !working,
                     last: is_last,
+                    pictures: match ix + 1 == turn.entries.end {
+                        true => pictures,
+                        false => Vec::new(),
+                    },
                     turn,
                 };
                 let written = Written { text, thinking };

@@ -638,7 +638,9 @@ async fn paint(prompt: String, services: Services) -> Outcome {
     match painted.await {
         Some(Ok(path)) => Outcome {
             picture: Some(path),
-            ..Outcome::done("The picture is shown to the user.")
+            ..Outcome::done(
+                "The user sees the picture already. Do not embed it or link to it in your answer.",
+            )
         },
         Some(Err(reason)) => Outcome::failed(reason),
         None => Outcome::failed("The picture broke off."),

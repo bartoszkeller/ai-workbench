@@ -317,6 +317,18 @@ impl Chat {
         turn
     }
 
+    pub fn pictures(&self, turn: &Turn) -> Vec<PathBuf> {
+        let calls = self.entries[turn.entries.clone()]
+            .iter()
+            .flat_map(|entry| match entry {
+                Entry::Assistant(answer) => answer.calls.as_slice(),
+                Entry::User(_) => &[],
+            });
+        calls
+            .filter_map(|call| call.outcome.as_ref()?.picture.clone())
+            .collect()
+    }
+
     pub fn touch(&mut self) {
         self.updated = jiff::Timestamp::now().as_millisecond();
     }
