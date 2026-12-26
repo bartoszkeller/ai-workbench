@@ -533,3 +533,29 @@ fn thoughts_and_the_time_of_every_step_are_kept(cx: &mut TestAppContext) {
     assert!(turn.0.has_steps && turn.0.entries == (1..3));
     assert_eq!(turn.1, Duration::ZERO);
 }
+
+#[gpui::test]
+fn the_sidebar_covers_a_narrow_window_until_it_is_closed(cx: &mut TestAppContext) {
+    let (app, cx) = open(cx);
+    let covers = |cx: &mut VisualTestContext| {
+        cx.run_until_parked();
+        app.workbench
+            .read_with(cx, |this, _| this.narrow && !this.collapsed)
+    };
+    cx.simulate_resize(gpui::size(px(500.), px(600.)));
+    assert!(!covers(cx));
+    cx.simulate_keystrokes(shortcut!("b"));
+    assert!(covers(cx));
+    cx.simulate_keystrokes("escape");
+    assert!(!covers(cx));
+    // The message field has the focus again.
+    write(cx, "Hello");
+    assert_eq!(app.requests(), 1);
+    cx.simulate_keystrokes(shortcut!("b"));
+    assert!(covers(cx));
+    cx.simulate_click(point(px(450.), px(300.)), Modifiers::default());
+    assert!(!covers(cx));
+    cx.simulate_keystrokes(shortcut!("b"));
+    cx.simulate_keystrokes(shortcut!("n"));
+    assert!(!covers(cx));
+}

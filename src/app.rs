@@ -3,9 +3,9 @@
 use std::{collections::HashMap, io, path::PathBuf, time::Duration};
 
 use gpui::{
-    AnyElement, App, AppContext, Context, DismissEvent, Entity, Focusable, InteractiveElement,
-    IntoElement, KeyBinding, ParentElement, Pixels, Render, SharedString, Styled, Subscription,
-    Task, Window, actions, div, px,
+    Animation, AnimationExt, AnyElement, App, AppContext, Context, DismissEvent, Entity,
+    FocusHandle, Focusable, InteractiveElement, IntoElement, KeyBinding, ParentElement, Pixels,
+    Render, SharedString, Styled, Subscription, Task, Window, actions, div, px,
 };
 use oxigen_ui::{
     AppFrame, Button, Clickable, ColorMode, Command, CommandPalette, Dialog, EmptyState, Field,
@@ -27,6 +27,8 @@ use crate::{
 /// Commands need a moment to end before the app is gone.
 const QUIT_DELAY: Duration = Duration::from_millis(120);
 const NARROW: Pixels = px(720.);
+const DRAWER: Pixels = px(260.);
+const DRAWER_TIME: Duration = Duration::from_millis(160);
 
 actions!(
     workbench,
@@ -34,6 +36,7 @@ actions!(
         NewChat,
         OpenSettings,
         ToggleSidebar,
+        CloseDrawer,
         ChooseModel,
         RenameChat,
         DeleteChat,
@@ -46,6 +49,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(shortcut!("n"), NewChat, None),
         KeyBinding::new(shortcut!(","), OpenSettings, None),
         KeyBinding::new(shortcut!("b"), ToggleSidebar, None),
+        KeyBinding::new("escape", CloseDrawer, Some("Drawer")),
         KeyBinding::new(shortcut!("m"), ChooseModel, None),
         KeyBinding::new("f2", RenameChat, None),
         KeyBinding::new(shortcut!("q"), Quit, None),
@@ -84,8 +88,10 @@ pub struct Workbench {
     store: Store,
     content: Content,
     collapsed: bool,
-    /// Whether the window has little room for the sidebar.
+    /// Whether the window has little room for the sidebar. It covers the chat
+    /// then while it is not collapsed.
     narrow: bool,
+    drawer: FocusHandle,
     /// The latest write. Each one waits for the one before.
     saving: Option<Task<()>>,
     failures: async_channel::Sender<io::Error>,
@@ -163,6 +169,7 @@ impl Workbench {
             content: Content::Loading,
             collapsed: false,
             narrow: false,
+            drawer: cx.focus_handle(),
             saving: None,
             failures,
             _reporting: reporting,
@@ -355,6 +362,7 @@ impl Workbench {
         });
         let view = view.clone();
         desk.place = Place::Chat(view.clone());
+        self.collapsed |= self.narrow;
         view.update(cx, |view, cx| view.focus(window, cx));
         cx.notify();
     }
@@ -362,6 +370,7 @@ impl Workbench {
     fn show_settings(&mut self, cx: &mut Context<Self>) {
         if let Some(desk) = self.desk() {
             desk.place = Place::Settings;
+            self.collapsed |= self.narrow;
             cx.notify();
         }
     }
@@ -540,12 +549,77 @@ impl Workbench {
         }
     }
 
-    fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+    fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.collapsed = !self.collapsed;
+        if self.narrow {
+            match self.collapsed {
+                true => self.focus_place(window, cx),
+                false => self.drawer.focus(window, cx),
+            }
+        }
         cx.notify();
     }
 
-    fn sidebar(&self, cx: &mut Context<Self>) -> Sidebar {
+    /// Goes back from the drawer to what it covered.
+    fn focus_place(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let place = self.desk().map(|desk| desk.place.clone());
+        if let Some(Place::Chat(view)) = place {
+            view.update(cx, |view, cx| view.focus(window, cx));
+        }
+    }
+
+    /// The whole sidebar above the darkened content of a narrow window.
+    fn drawer(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        if !self.narrow || self.collapsed {
+            return None;
+        }
+        let colors = Theme::get(cx).colors;
+        let sidebar = self.sidebar(false, cx).width(DRAWER);
+        // A sidebar comes only with a title bar next to it. The panel cuts it off.
+        let layout = div()
+            .flex()
+            .flex_none()
+            .h_full()
+            .w(DRAWER + NARROW)
+            .child(SidebarLayout::new(sidebar, TitleBar::new()));
+        let panel = div()
+            .id("panel")
+            .key_context("Drawer")
+            .track_focus(&self.drawer)
+            .on_action(cx.listener(|this, _: &CloseDrawer, window, cx| {
+                this.toggle_sidebar(window, cx);
+            }))
+            .occlude()
+            .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .w(DRAWER)
+            .flex()
+            .overflow_hidden()
+            .bg(colors.background)
+            .shadow_lg()
+            .child(layout)
+            .with_animation(
+                "slide",
+                Animation::new(DRAWER_TIME).with_easing(gpui::ease_out_quint()),
+                |panel, progress| panel.left(DRAWER * (progress - 1.)),
+            );
+        let scrim = div()
+            .id("drawer")
+            .occlude()
+            .absolute()
+            .inset_0()
+            .overflow_hidden()
+            .bg(colors.scrim)
+            .on_any_mouse_down(cx.listener(|this, _, window, cx| {
+                cx.stop_propagation();
+                this.toggle_sidebar(window, cx);
+            }));
+        Some(scrim.child(panel))
+    }
+
+    fn sidebar(&self, collapsed: bool, cx: &mut Context<Self>) -> Sidebar {
         let new = SidebarItem::new(IconName::Plus, "New chat")
             .on_click(cx.listener(|this, _, window, cx| this.new_chat(window, cx)));
         let mut sidebar = Sidebar::new()
@@ -553,8 +627,8 @@ impl Workbench {
             // The chats are things of the person, so colors would suggest a meaning.
             .icons(SidebarIcons::Plain)
             .items([new])
-            .collapsed(self.collapsed)
-            .on_toggle(cx.listener(|this, _: &bool, _, cx| this.toggle_sidebar(cx)));
+            .collapsed(collapsed)
+            .on_toggle(cx.listener(|this, _: &bool, window, cx| this.toggle_sidebar(window, cx)));
         let Content::Ready(desk) = &self.content else {
             return sidebar;
         };
@@ -734,10 +808,13 @@ impl Render for Workbench {
             .flex_1()
             .min_h(px(0.))
             .child(self.main(cx));
+        let sidebar = self.sidebar(self.collapsed || self.narrow, cx);
         AppFrame::new()
             .on_action(cx.listener(|this, _: &NewChat, window, cx| this.new_chat(window, cx)))
             .on_action(cx.listener(|this, _: &OpenSettings, _, cx| this.show_settings(cx)))
-            .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| this.toggle_sidebar(cx)))
+            .on_action(
+                cx.listener(|this, _: &ToggleSidebar, window, cx| this.toggle_sidebar(window, cx)),
+            )
             .on_action(cx.listener(|this, _: &ChooseModel, window, cx| {
                 this.choose_model(ModelUse::Chat, window, cx);
             }))
@@ -748,7 +825,8 @@ impl Render for Workbench {
                 this.delete_chat(window, cx);
             }))
             .on_action(|_: &Quit, _, cx| cx.quit())
-            .child(SidebarLayout::new(self.sidebar(cx), self.title_bar(cx)).child(content))
+            .child(SidebarLayout::new(sidebar, self.title_bar(cx)).child(content))
+            .children(self.drawer(cx))
             .children(dialog)
             .children(palette)
     }
