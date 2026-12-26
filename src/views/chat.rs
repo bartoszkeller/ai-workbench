@@ -727,7 +727,7 @@ impl ChatView {
             .on_click(cx.listener(|_, _, _, cx| cx.emit(ChatRequest::ChooseModel)));
         let main = match working {
             true => Button::icon_only("stop", IconName::Stop, "Stop")
-                .style(oxigen_ui::ButtonStyle::Secondary)
+                .danger()
                 .on_click(cx.listener(|this, _, _, cx| this.stop(cx))),
             false => Button::icon_only("send", IconName::ArrowUp, "Send")
                 .primary()
