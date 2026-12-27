@@ -9,15 +9,16 @@ use std::{
 use gpui::{
     AnyElement, App, ClickEvent, ClipboardItem, Context, InteractiveElement, IntoElement,
     ObjectFit, ParentElement, Pixels, SharedString, StatefulInteractiveElement, Styled,
-    StyledImage, div, img, prelude::*, px, relative,
+    StyledImage, Window, div, img, prelude::*, px, relative,
 };
 use oxigen_ui::{
     Button, Clickable, Icon, IconName, InteractiveExt, RADIUS, RADIUS_CARD, Sizable, Spinner,
-    SurfaceExt, Text, Theme, Tooltip, h_flex, v_flex,
+    SurfaceExt, Text, Theme, h_flex, v_flex,
 };
 
 use super::{
     chat::{ChatRequest, ChatView},
+    picture::{self, round_button},
     rich_text::{MAX_OUTPUT_HEIGHT, change, code_text, markdown},
     scroll::Scroller,
     selection::{NotSelecting, Pieces},
@@ -35,7 +36,7 @@ const PICTURE_HEIGHT: Pixels = px(320.);
 const PICTURE: &str = "picture";
 
 /// A message of the person, on the right and at most half as wide as an answer.
-pub fn prompt(ix: usize, prompt: &Prompt, pieces: &Pieces, cx: &App) -> AnyElement {
+pub fn prompt(ix: usize, prompt: &Prompt, pieces: &Pieces, cx: &Context<ChatView>) -> AnyElement {
     let files = prompt.attachments.iter().enumerate();
     let files: Vec<_> = files.map(|(ix, file)| attachment(ix, file, cx)).collect();
     let bubble = v_flex()
@@ -60,7 +61,7 @@ pub fn prompt(ix: usize, prompt: &Prompt, pieces: &Pieces, cx: &App) -> AnyEleme
 }
 
 /// A file that belongs to a message. Pictures are shown, others are named.
-pub fn attachment(ix: usize, file: &Attachment, cx: &App) -> AnyElement {
+pub fn attachment(ix: usize, file: &Attachment, cx: &Context<ChatView>) -> AnyElement {
     let colors = Theme::get(cx).colors;
     if file.kind.picture_type().is_some() {
         let path = file.path.clone();
@@ -68,7 +69,7 @@ pub fn attachment(ix: usize, file: &Attachment, cx: &App) -> AnyElement {
             .id(("file", ix))
             .aria_label(file.name.clone())
             .interactive(cx)
-            .on_click(move |_, _, cx| cx.open_with_system(&path))
+            .on_click(show(path, cx))
             .child(
                 img(file.path.clone())
                     .h(px(72.))
@@ -506,7 +507,6 @@ fn pictures(paths: &[PathBuf], cx: &mut Context<ChatView>) -> Option<AnyElement>
 }
 
 fn painted(ix: usize, path: &Path, cx: &mut Context<ChatView>) -> AnyElement {
-    let shown = path.to_owned();
     let picture = div()
         .id("open")
         .max_w_full()
@@ -514,7 +514,7 @@ fn painted(ix: usize, path: &Path, cx: &mut Context<ChatView>) -> AnyElement {
         .rounded(RADIUS)
         .aria_label("Open the picture")
         .interactive(cx)
-        .on_click(move |_, _, cx| cx.open_with_system(&shown))
+        .on_click(show(path.to_owned(), cx))
         .child(
             img(path.to_owned())
                 // The width follows from it. A width in percent would win over
@@ -542,38 +542,31 @@ fn painted(ix: usize, path: &Path, cx: &mut Context<ChatView>) -> AnyElement {
         .into_any_element()
 }
 
-/// A round button that appears while the pointer is over the picture.
-fn download(path: &Path, cx: &mut Context<ChatView>) -> AnyElement {
-    let colors = Theme::get(cx).colors;
+/// Opens a picture above the window.
+fn show(
+    path: PathBuf,
+    cx: &Context<ChatView>,
+) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
+    cx.listener(move |_, _, _, cx| cx.emit(ChatRequest::ShowPicture(path.clone())))
+}
+
+/// Appears while the pointer is over the picture.
+fn download(path: &Path, cx: &App) -> AnyElement {
+    let ring = Theme::get(cx).colors.focus_ring;
     let path = path.to_owned();
-    h_flex()
-        .id("download")
-        .role(gpui::Role::Button)
-        .aria_label("Download")
-        .tooltip(Tooltip::text("Download"))
+    round_button("download", IconName::Download, "Download", cx)
         .absolute()
         .top_2()
         .right_2()
-        .size(px(32.))
-        .justify_center()
-        .rounded_full()
-        .border_1()
-        .border_color(colors.border)
-        .bg(colors.surface)
-        .cursor_pointer()
         .opacity(0.)
         .group_hover(PICTURE, |style| style.opacity(1.))
-        // The other colors for this are translucent, and would show the picture.
-        .hover(|style| style.bg(colors.surface.blend(colors.inset)))
-        .tab_index(0)
         // The keyboard reaches it without a pointer.
-        .focus_visible(|style| style.opacity(1.).border_color(colors.focus_ring))
-        .on_click(cx.listener(move |this, _, window, cx| {
+        .focus_visible(move |style| style.opacity(1.).border_color(ring))
+        .on_click(move |_, window, cx| {
             // A click on the picture itself opens it.
             cx.stop_propagation();
-            this.save_picture(path.clone(), window, cx);
-        }))
-        .child(Icon::new(IconName::Download).size(px(16.)))
+            picture::save(path.clone(), window, cx);
+        })
         .into_any_element()
 }
 

@@ -594,3 +594,31 @@ fn any_chat_in_the_list_can_be_renamed_and_deleted(cx: &mut TestAppContext) {
     // The open chat stays open.
     assert!(app.chat(cx) == second);
 }
+
+#[gpui::test]
+fn a_picture_opens_above_the_chat_until_it_is_closed(cx: &mut TestAppContext) {
+    let (app, cx) = open(cx);
+    write(cx, "Hello");
+    app.finish(Vec::new(), cx);
+    let shown = |cx: &mut VisualTestContext| {
+        cx.run_until_parked();
+        app.workbench
+            .update(cx, |this, _| this.desk().unwrap().lightbox.is_some())
+    };
+    let show = |cx: &mut VisualTestContext| {
+        app.workbench.update_in(cx, |this, window, cx| {
+            this.show_picture(PathBuf::from("missing.png"), window, cx);
+        });
+    };
+    show(cx);
+    assert!(shown(cx));
+    cx.simulate_keystrokes("escape");
+    assert!(!shown(cx));
+    show(cx);
+    assert!(shown(cx));
+    cx.simulate_click(point(px(30.), px(300.)), Modifiers::default());
+    assert!(!shown(cx));
+    // The message field has the focus again.
+    write(cx, "Again");
+    assert_eq!(app.requests(), 2);
+}

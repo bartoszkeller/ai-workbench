@@ -22,6 +22,7 @@ use crate::{
     views::{
         chat::{ChatRequest, ChatView, name_of},
         chat_list::{ChatList, ChatRow},
+        picture::Lightbox,
         settings::{ChooseImageModel, SettingsView},
     },
 };
@@ -110,6 +111,7 @@ struct Desk {
     settings: Entity<SettingsView>,
     palette: Option<(Entity<CommandPalette>, Subscription)>,
     renaming: Option<Renaming>,
+    lightbox: Option<(Entity<Lightbox>, Subscription)>,
     /// Watches the chats by their id.
     watching: HashMap<ChatId, [Subscription; 2]>,
     _subscriptions: [Subscription; 3],
@@ -246,6 +248,7 @@ impl Workbench {
             settings: page,
             palette: None,
             renaming: None,
+            lightbox: None,
             watching: HashMap::new(),
             _subscriptions: subscriptions,
         };
@@ -354,6 +357,9 @@ impl Workbench {
                             this.choose_model(ModelUse::ThisPicture, window, cx);
                         }
                         ChatRequest::OpenSettings => this.connect(window, cx),
+                        ChatRequest::ShowPicture(path) => {
+                            this.show_picture(path.clone(), window, cx);
+                        }
                     },
                 );
             // Lives as long as the view, which is the only one that sends.
@@ -420,6 +426,25 @@ impl Workbench {
         });
         if let Some(desk) = self.desk() {
             desk.palette = Some((palette, closing));
+        }
+        cx.notify();
+    }
+
+    fn show_picture(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let lightbox = cx.new(|cx| Lightbox::new(path, window, cx));
+        let closing = cx.subscribe_in(
+            &lightbox,
+            window,
+            |this, _, _: &DismissEvent, window, cx| {
+                if let Some(desk) = this.desk() {
+                    desk.lightbox = None;
+                }
+                this.focus_place(window, cx);
+                cx.notify();
+            },
+        );
+        if let Some(desk) = self.desk() {
+            desk.lightbox = Some((lightbox, closing));
         }
         cx.notify();
     }
@@ -870,12 +895,13 @@ impl Desk {
 impl Render for Workbench {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.focus_name(window, cx);
-        let (palette, renaming) = match &self.content {
+        let (palette, renaming, lightbox) = match &self.content {
             Content::Ready(desk) => (
                 desk.palette.as_ref().map(|(palette, _)| palette.clone()),
                 desk.renaming.as_ref().map(|open| open.input.clone()),
+                desk.lightbox.as_ref().map(|(lightbox, _)| lightbox.clone()),
             ),
-            Content::Loading | Content::Failed(_) => (None, None),
+            Content::Loading | Content::Failed(_) => (None, None, None),
         };
         let dialog = renaming.map(|input| self.rename_dialog(&input, cx));
         let content = div()
@@ -907,6 +933,7 @@ impl Render for Workbench {
             .on_action(|_: &Quit, _, cx| cx.quit())
             .child(SidebarLayout::new(sidebar, self.title_bar(cx)).child(content))
             .children(self.drawer(window, cx))
+            .children(lightbox)
             .children(dialog)
             .children(palette)
     }

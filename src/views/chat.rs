@@ -63,6 +63,7 @@ pub enum ChatRequest {
     /// For the picture that waits for one.
     ChooseImageModel,
     OpenSettings,
+    ShowPicture(PathBuf),
 }
 
 pub struct ChatView {
@@ -444,34 +445,6 @@ impl ChatView {
         }
         self.conversation
             .update(cx, |chat, cx| chat.set_project(project, cx));
-    }
-
-    pub fn save_picture(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        let folder = directories::UserDirs::new()
-            .and_then(|dirs| dirs.picture_dir().map(Path::to_owned))
-            .unwrap_or_default();
-        let extension = path.extension().unwrap_or_default().to_string_lossy();
-        let chosen = cx.prompt_for_new_path(&folder, Some(&format!("Picture.{extension}")));
-        cx.spawn_in(window, async move |this, cx| {
-            let Ok(Ok(Some(target))) = chosen.await else {
-                return;
-            };
-            let copying = cx
-                .background_executor()
-                .spawn(async move { std::fs::copy(path, target) });
-            let result = copying.await;
-            // The chat may have been closed in the meantime.
-            this.update_in(cx, |_, window, cx| {
-                let toast = match result {
-                    Ok(_) => Toast::new(Severity::Success, "Picture saved"),
-                    Err(error) => Toast::new(Severity::Danger, "Could not save the picture")
-                        .description(error.to_string()),
-                };
-                toast.show(window, cx);
-            })
-            .ok();
-        })
-        .detach();
     }
 
     /// Parses an answer again only if it has grown.
