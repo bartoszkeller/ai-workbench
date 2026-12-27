@@ -328,7 +328,7 @@ fn a_deleted_chat_can_be_brought_back(cx: &mut TestAppContext) {
     assert_eq!((app.listed(cx), app.saved().len()), (0, 0));
     for _ in 0..2 {
         app.workbench.update_in(cx, |this, window, cx| {
-            this.restore(chat.clone(), window, cx);
+            this.restore(chat.clone(), true, window, cx);
         });
     }
     cx.run_until_parked();
@@ -558,4 +558,39 @@ fn the_sidebar_covers_a_narrow_window_until_it_is_closed(cx: &mut TestAppContext
     cx.simulate_keystrokes(shortcut!("b"));
     cx.simulate_keystrokes(shortcut!("n"));
     assert!(!covers(cx));
+}
+
+#[gpui::test]
+fn any_chat_in_the_list_can_be_renamed_and_deleted(cx: &mut TestAppContext) {
+    let (app, cx) = open(cx);
+    write(cx, "First");
+    app.finish(Vec::new(), cx);
+    let first = app.chat(cx);
+    cx.simulate_keystrokes(shortcut!("n"));
+    write(cx, "Second");
+    app.finish(Vec::new(), cx);
+    let second = app.chat(cx);
+    // Its row is below "New chat", the title of the group, and the latest chat.
+    let row = point(px(100.), px(44. + 34. + 34. + 34. + 17.));
+    let choose = |keys: &str, cx: &mut VisualTestContext| {
+        cx.simulate_mouse_down(row, MouseButton::Right, Modifiers::default());
+        cx.simulate_mouse_up(row, MouseButton::Right, Modifiers::default());
+        cx.run_until_parked();
+        cx.simulate_keystrokes(keys);
+        cx.run_until_parked();
+    };
+    choose("down enter", cx);
+    cx.simulate_input("Greeting");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    let title = |chat: &Entity<Conversation>, cx: &mut VisualTestContext| {
+        chat.read_with(cx, |chat, _| chat.chat().title.clone())
+    };
+    assert_eq!(title(&first, cx), "Greeting");
+    assert_eq!(title(&second, cx), "Second");
+    choose("up enter", cx);
+    assert_eq!(app.saved().len(), 1);
+    assert_eq!(app.saved()[0].title, "Second");
+    // The open chat stays open.
+    assert!(app.chat(cx) == second);
 }
